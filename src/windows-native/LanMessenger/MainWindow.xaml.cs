@@ -29,6 +29,7 @@ public sealed partial class MainWindow : Window
     // True after the user has explicitly requested Quit (tray menu or AppDelegate); causes
     // closing the window to actually exit the process rather than hide.
     private bool _allowExit;
+    private bool _quitting;
     // Tracks tray-hide separately so the minimized-state handler doesn't clobber it.
     private bool _isHiddenToTray;
 
@@ -110,6 +111,10 @@ public sealed partial class MainWindow : Window
         // unpackaged-WinUI3 way to do this — the regular Window.Closed event fires
         // too late to cancel.
         appWindow.Closing += OnAppWindowClosing;
+        // WinUI keeps the process alive until its last window closes, so an open
+        // image preview or remote screen would leave a copy running with no chat
+        // window.
+        Closed += (_, _) => Application.Current.Exit();
         appWindow.Changed += OnAppWindowChanged;
         Activated += OnWindowActivated;
     }
@@ -341,12 +346,23 @@ public sealed partial class MainWindow : Window
             HideWindow();
             return;
         }
-        App.ReleaseInstance();
-        // The app is actually exiting — announce departure so peers flip us
-        // offline instantly instead of waiting out the silence timeout. The send
-        // is a non-blocking UDP sendto handed to the kernel, so it completes
-        // before the process tears down.
+        BeginQuit();
+    }
+
+    // Everything a real quit owes the network, whichever way it started.
+    private void BeginQuit()
+    {
+        _allowExit = true;
+        if (_quitting) return;
+        _quitting = true;
+        // Announce departure so peers flip us offline instantly instead of
+        // waiting out the silence timeout. The send is a non-blocking UDP sendto
+        // handed to the kernel, so it survives the sockets closing below.
         Model.Coordinator.SendGoodbye();
+        // Give up the port before the name. The other way round, a copy started
+        // in between shares the port with this one and misses messages.
+        Model.Coordinator.Stop();
+        App.ReleaseInstance();
     }
 
     private void HideWindow()
@@ -388,11 +404,8 @@ public sealed partial class MainWindow : Window
 
     private void QuitFromTray()
     {
-        App.ReleaseInstance();
-        // Application.Exit() may not raise AppWindow.Closing, so announce
-        // departure here too. A duplicate goodbye is harmless (peers dedup it).
-        Model.Coordinator.SendGoodbye();
-        _allowExit = true;
+        // Application.Exit() may not raise AppWindow.Closing, so do this here too.
+        BeginQuit();
         Application.Current.Exit();
     }
 

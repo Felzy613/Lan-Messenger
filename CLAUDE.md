@@ -922,7 +922,10 @@ Use the smallest sufficient set for the change:
   Windows lets both bind 54232 and gives each connection to only one of them, so
   the user saw "it doesn't show up on the one that's open, I have to click the
   popup": the clicked-open copy had only read the message from disk. Both copies
-  also save whole history and config files over each other. `SingleInstance`
+  also save whole history and config files over each other. Quitting has to free
+  the port before the name (`MainWindow.BeginQuit`), and has to end the process:
+  WinUI keeps it alive while any window, such as an image preview, is still open,
+  and that leftover would go on taking messages. `SingleInstance`
   (a named mutex and event) is taken first thing in `App.OnLaunched`; a second
   launch asks the first to show its window and exits. A start that fails must
   release it and exit, or an invisible process turns away every later launch.

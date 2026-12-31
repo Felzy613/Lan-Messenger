@@ -27,6 +27,13 @@ this: LaunchServices runs one copy of a bundle and the delegate handles clicks.
 `ValidatedEdit`, so Windows validated and then silently dropped every edit made
 over the LAN (relayed edits worked). An unrouted packet type now logs an error.
 
+**Second gap, closed before release.** With close-to-tray off, closing the main
+window released the lock, but WinUI keeps the process alive until its *last*
+window closes. An open image preview or remote-desktop viewer therefore left a
+copy holding 54232 with nothing stopping a second one. `BeginQuit` now says
+goodbye, stops the network, releases the name, in that order, and the window's
+`Closed` handler exits the app.
+
 **How to apply.** If a user reports messages missing from an open window, count
 the `LanMessenger.exe` processes in Task Manager before looking at the UI.
 

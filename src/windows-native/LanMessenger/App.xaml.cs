@@ -14,7 +14,7 @@ public partial class App : Application
     // Held for the life of the process; see SingleInstance.
     private static LanMessenger.Core.Services.SingleInstance? _instance;
 
-    /// <summary>Called when quitting begins, so a relaunch is not turned away.</summary>
+    /// <summary>Called once a quitting copy has let go of the port, so a relaunch is not turned away.</summary>
     public static void ReleaseInstance()
     {
         _instance?.Dispose();

@@ -86,9 +86,9 @@ public sealed class SingleInstance : IDisposable
             _showRequested, (_, _) => show(), null, Timeout.Infinite, executeOnlyOnce: false);
 
     /// <summary>
-    /// Gives the name up. Done at the start of quitting, not left to process
-    /// exit, so a launch made while this copy is still closing opens a window
-    /// instead of signalling one that is going away.
+    /// Gives the name up. Done as soon as a quitting copy has freed the port,
+    /// not left to process exit, so a launch made while this copy is still
+    /// closing opens a window instead of signalling one that is going away.
     /// </summary>
     public void Dispose()
     {
