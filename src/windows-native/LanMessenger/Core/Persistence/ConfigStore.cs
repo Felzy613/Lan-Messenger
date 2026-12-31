@@ -1,6 +1,7 @@
 using LanMessenger.Core.Networking.Media;
 using LanMessenger.Core.Services;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace LanMessenger.Core.Persistence;
@@ -72,6 +73,12 @@ public sealed class AppConfig
     // this build does not know, taking the rest of the config with it.
     [JsonPropertyName("remote_desktop_mode")]   public string RemoteDesktopModeRaw { get; set; } =
         RemoteDesktopModeParser.OffToken;
+    // Set while the offer to take over the Python app's identity and history is
+    // waiting for an answer, so quitting with the question open does not lose
+    // it. Only written when true; older versions ignore it.
+    [JsonPropertyName("python_import_pending")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PythonImportPending { get; set; }
 
     [JsonIgnore]
     public RemoteDesktopMode RemoteDesktopMode
@@ -79,45 +86,92 @@ public sealed class AppConfig
         get => RemoteDesktopModeParser.Parse(RemoteDesktopModeRaw);
         set => RemoteDesktopModeRaw = value.ToToken();
     }
+
+    /// <summary>
+    /// Decodes a config file, leaving out only what cannot be read. One bad
+    /// contact or queued message used to fail the decode, and with it went every
+    /// contact and the whole outbox. Throws when the file is not a JSON object.
+    /// </summary>
+    public static SafeFile.Decoded<AppConfig> Decode(byte[] data)
+    {
+        var json = SafeFile.Text(data);
+        try { return new(Parse(json), Complete: true); }
+        catch (JsonException) { }
+
+        if (JsonNode.Parse(json) is not JsonObject fields) throw new JsonException("not a JSON object");
+        foreach (var (key, value) in fields.ToList())
+        {
+            if (Reads(key, value)) continue;
+            LanLogger.Warn("Storage", $"config.json: part of \"{key}\" could not be read");
+            if (value is JsonArray list)
+                fields[key] = new JsonArray(list.Where(item => Reads(key, new JsonArray(item?.DeepClone())))
+                                                .Select(item => item?.DeepClone()).ToArray());
+            else
+                fields.Remove(key);
+        }
+        return new(Parse(fields.ToJsonString()), Complete: false);
+
+        static bool Reads(string key, JsonNode? value)
+        {
+            try { Parse(new JsonObject { [key] = value?.DeepClone() }.ToJsonString()); return true; }
+            catch (JsonException) { return false; }
+        }
+    }
+
+    private static AppConfig Parse(string json)
+    {
+        var config = JsonSerializer.Deserialize<AppConfig>(json) ?? throw new JsonException("not a JSON object");
+        // An explicit null is not an error to the serializer, only to whatever
+        // reads the list later.
+        config.Contacts              = Present(config.Contacts);
+        config.HiddenConversations   = Present(config.HiddenConversations);
+        config.ArchivedConversations = Present(config.ArchivedConversations);
+        config.PendingMessages       = Present(config.PendingMessages);
+        config.PendingFiles          = Present(config.PendingFiles);
+        return config;
+
+        static List<T> Present<T>(List<T>? list) => list?.Where(item => item is not null).ToList() ?? [];
+    }
 }
 
 // Manages reading/writing config.json in %APPDATA%\LanMessenger\.
 // The private key is NOT stored here — it lives in a DPAPI-protected file (KeyManager).
 public sealed class ConfigStore
 {
-    private static readonly string _appDataDir = ResolveAppDataDir();
+    private static readonly JsonSerializerOptions _saveOpts = new() { WriteIndented = true };
 
-    private static string ResolveAppDataDir()
-    {
-        // No test saves config today, but every queued message or contact
-        // change does, and a test that reached one would put its pending
-        // message in the real outbox. See TestIsolation.
-        if (TestIsolation.IsActive) return TestIsolation.ScratchPath("config");
+    public static ConfigStore Shared { get; } = new(
+        AppDataFolder.Location,
+        TestIsolation.IsActive
+            ? TestIsolation.ScratchPath("python")
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".lan_messenger"));
 
-        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        if (string.IsNullOrEmpty(appData))
-            appData = Environment.GetEnvironmentVariable("APPDATA");
-        if (string.IsNullOrEmpty(appData))
-            appData = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "AppData", "Roaming");
-        return Path.Combine(appData, "LanMessenger");
-    }
-
-    public static ConfigStore Shared { get; } = new();
-
-    private readonly string _configPath;
+    private readonly string _appDataDir;
+    private readonly SafeFile _file;
     // Python app's config path for migration detection
-    private readonly string _pythonConfigPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-        ".lan_messenger", "config.json");
+    private readonly string _pythonConfigPath;
 
     public AppConfig Config { get; private set; } = new();
 
-    private ConfigStore()
+    /// <summary>
+    /// Why config.json could not be opened, or null. While it is set nothing is
+    /// saved, because what is in memory is not what the user had.
+    /// </summary>
+    public string? LoadFailure { get; private set; }
+
+    /// <summary>
+    /// There was no config when this launch began. Asked once, at load: the
+    /// first save creates the file, so looking later always says "no".
+    /// </summary>
+    public bool IsFirstRun { get; private set; }
+
+    public ConfigStore(string directory, string pythonDirectory, int[]? retryDelays = null)
     {
-        Directory.CreateDirectory(_appDataDir);
-        _configPath = Path.Combine(_appDataDir, "config.json");
+        _appDataDir = directory;
+        _file = new SafeFile(Path.Combine(directory, "config.json"), retryDelays);
+        _pythonConfigPath = Path.Combine(pythonDirectory, "config.json");
+        try { Directory.CreateDirectory(directory); }
+        catch (Exception ex) { LanLogger.Error("Storage", $"could not create {directory}: {ex.Message}"); }
         Load();
     }
 
@@ -127,6 +181,8 @@ public sealed class ConfigStore
         string.IsNullOrEmpty(Config.InboxDir)
             ? Path.Combine(_appDataDir, "Received")
             : Config.InboxDir;
+
+    public string ConfigFilePath => _file.FilePath;
 
     public string HistoryFilePath => Path.Combine(_appDataDir, "history.enc");
 
@@ -148,91 +204,134 @@ public sealed class ConfigStore
 
     // MARK: - Persistence
 
+    /// <summary>Safe to call again after a failure.</summary>
     public void Load()
     {
-        if (!File.Exists(_configPath)) return;
-        try
+        LoadFailure = null;
+        IsFirstRun = false;
+        var outcome = _file.Load(AppConfig.Decode);
+        if (outcome.Value is not null) Config = outcome.Value;
+        switch (outcome.Result)
         {
-            var json = File.ReadAllText(_configPath);
-            Config = JsonSerializer.Deserialize<AppConfig>(json) ?? new AppConfig();
+            case SafeFile.Result.Missing:
+                IsFirstRun = true;
+                break;
+            case SafeFile.Result.Partial:
+                Save();
+                StartupNotices.Add("Some of your settings, contacts or unsent messages could not be read and were left out. " +
+                    $"The original file was kept as {outcome.Kept}.");
+                break;
+            case SafeFile.Result.Restored:
+                StartupNotices.Add("Your settings and contacts file was missing or damaged, so the last good copy was restored. " +
+                    "The most recent change may be missing." +
+                    (outcome.Kept is null ? "" : $" The damaged file was kept as {outcome.Kept}."));
+                break;
+            case SafeFile.Result.Lost:
+                StartupNotices.Add("Your settings and contacts file is damaged and had no usable backup, so LAN Messenger " +
+                    $"started with empty settings. The damaged file was kept as {outcome.Kept}.");
+                break;
+            case SafeFile.Result.Blocked:
+                LoadFailure = outcome.Reason ?? "unknown error";
+                break;
         }
-        catch { Config = new AppConfig(); }
     }
 
-    private static readonly JsonSerializerOptions _saveOpts = new() { WriteIndented = true };
+    // Called from both the UI thread and background tasks (update checks,
+    // pending-queue completions). The lock spans the snapshot and the write, so
+    // an older snapshot can never land on top of a newer one.
     private readonly object _saveLock = new();
 
     public void Save()
     {
+        if (LoadFailure is not null)
+        {
+            LanLogger.Error("Storage", "config.json not saved: it was never loaded");
+            return;
+        }
         try
         {
-            var json = JsonSerializer.Serialize(Config, _saveOpts);
-            // Serialize writers and replace atomically: Save() is called from
-            // both the UI thread and background tasks (update checks, pending-
-            // queue completions). Interleaved direct writes could corrupt
-            // config.json, and a corrupt config silently drops all contacts on
-            // the next launch.
-            lock (_saveLock)
-            {
-                var tmp = _configPath + ".tmp";
-                File.WriteAllText(tmp, json);
-                File.Move(tmp, _configPath, overwrite: true);
-            }
+            lock (_saveLock) _file.Write(JsonSerializer.SerializeToUtf8Bytes(Config, _saveOpts));
         }
-        catch { }
+        catch (Exception ex)
+        {
+            // Not only a full disk: a list changed by the UI thread while a
+            // background save walks it lands here too, and the change that
+            // caused it brings its own save.
+            LanLogger.Error("Storage", $"config.json could not be saved: {ex.GetType().Name}: {ex.Message}");
+        }
     }
 
     // MARK: - Migration from Python app
 
-    public bool NeedsMigration =>
-        !File.Exists(_configPath) && File.Exists(_pythonConfigPath);
+    /// <summary>A Python config exists and no native config existed when this launch began.</summary>
+    public bool NeedsMigration => IsFirstRun && File.Exists(_pythonConfigPath);
 
-    // Import non-key fields from the Python config.json.
-    // Returns the raw private key base64 string if present (caller decides what to do with it).
-    public string? ImportPythonConfig()
+    public string PythonHistoryPath => Path.Combine(Path.GetDirectoryName(_pythonConfigPath)!, "history.enc");
+
+    /// <summary>The Python app's raw private key in base64, or null when it has none.</summary>
+    public string? PythonPrivateKey()
     {
-        if (!File.Exists(_pythonConfigPath)) return null;
         try
         {
-            var json = File.ReadAllText(_pythonConfigPath);
-            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            using var doc = JsonDocument.Parse(File.ReadAllText(_pythonConfigPath));
+            return Text(doc.RootElement, "private_key_b64");
+        }
+        catch (Exception ex)
+        {
+            LanLogger.Error("Migration", $"the Python app's config could not be read: {ex.Message}");
+            return null;
+        }
+    }
+
+    // Import everything except the private key and history from the Python
+    // config. Those two belong together, one opens the other, and the user is
+    // asked about them: PythonImportPending holds the question open.
+    public void ImportPythonConfig()
+    {
+        IsFirstRun = false;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(_pythonConfigPath));
             var root = doc.RootElement;
 
-            if (root.TryGetProperty("username", out var u)) Config.Username = u.GetString() ?? Config.Username;
-            if (root.TryGetProperty("update_server_url", out var url)) Config.UpdateServerURL = url.GetString() ?? "";
-            if (root.TryGetProperty("inbox_dir", out var inbox)) Config.InboxDir = inbox.GetString() ?? "";
+            Config.Username        = Text(root, "username") ?? Config.Username;
+            Config.UpdateServerURL = Text(root, "update_server_url") ?? "";
+            Config.InboxDir        = Text(root, "inbox_dir") ?? "";
 
             if (root.TryGetProperty("hidden_conversations", out var hc) && hc.ValueKind == JsonValueKind.Array)
                 Config.HiddenConversations = hc.EnumerateArray()
-                    .Select(e => e.GetString() ?? "").Where(s => s.Length > 0).ToList();
+                    .Where(e => e.ValueKind == JsonValueKind.String)
+                    .Select(e => e.GetString()!).Where(s => s.Length > 0).ToList();
 
+            // Field by field: GetString throws on a missing or non-text one,
+            // which cost every contact when a single one had it.
             if (root.TryGetProperty("contacts", out var contacts) && contacts.ValueKind == JsonValueKind.Array)
-                Config.Contacts = contacts.EnumerateArray().Select(c =>
+                Config.Contacts = contacts.EnumerateArray().Select(c => new ContactConfig
                 {
-                    c.TryGetProperty("public_key_b64", out var k);
-                    c.TryGetProperty("username", out var n);
-                    c.TryGetProperty("last_ip", out var ip);
-                    return new ContactConfig
-                    {
-                        PublicKeyB64 = k.GetString() ?? "",
-                        Username     = n.GetString() ?? "",
-                        LastIP       = ip.GetString() ?? "",
-                    };
+                    PublicKeyB64 = Text(c, "public_key_b64") ?? "",
+                    Username     = Text(c, "username") ?? "",
+                    LastIP       = Text(c, "last_ip") ?? "",
                 }).Where(c => c.PublicKeyB64.Length > 0).ToList();
 
+            Config.PythonImportPending = Text(root, "private_key_b64") is not null;
             Save();
-
-            // Copy history.enc if present
-            var pyHistory = Path.Combine(Path.GetDirectoryName(_pythonConfigPath)!, "history.enc");
-            if (File.Exists(pyHistory) && !File.Exists(HistoryFilePath))
-                File.Copy(pyHistory, HistoryFilePath);
-
-            // Return raw private key b64 if present
-            if (root.TryGetProperty("private_key_b64", out var key))
-                return key.GetString();
-
-            return null;
         }
-        catch { return null; }
+        catch (Exception ex)
+        {
+            LanLogger.Error("Migration", $"the Python app's config could not be read: {ex.Message}");
+            StartupNotices.Add("Settings from the older LAN Messenger app were found but could not be read, " +
+                $"so nothing was imported. They are still at {_pythonConfigPath}.");
+        }
     }
+
+    /// <summary>The question about the Python app's identity has been answered.</summary>
+    public void FinishPythonImport()
+    {
+        Config.PythonImportPending = false;
+        Save();
+    }
+
+    private static string? Text(JsonElement owner, string name) =>
+        owner.ValueKind == JsonValueKind.Object && owner.TryGetProperty(name, out var value)
+            && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 }

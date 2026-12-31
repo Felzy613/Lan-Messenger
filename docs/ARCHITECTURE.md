@@ -97,7 +97,8 @@ Use [FILE_MAP.md](FILE_MAP.md) for the detailed inventory.
 
 ### macOS
 
-1. `LanMessengerApp` creates `AppModel` as a `@StateObject`.
+1. `LanMessengerApp.init` runs `StartupCheck` (see Data That Cannot Be Read), then
+   `AppModel` is created as a `@StateObject`.
 2. `LanMessengerAppDelegate.applicationWillFinishLaunching` applies the
    persisted dock policy before SwiftUI creates windows.
 3. `LanMessengerAppDelegate.applicationDidFinishLaunching` starts
@@ -106,9 +107,12 @@ Use [FILE_MAP.md](FILE_MAP.md) for the detailed inventory.
    surface, a launch lands behind whatever was already on screen, and a launch at
    login can come up with the `Window` scene never materialised at all.
 4. `AppModel.init` wires service delegates and calls `start`.
-5. `start` sets a non-default username from `NSFullUserName`, starts networking,
-   requests notification permission, loads history, starts timers, checks legacy
-   migration, applies dock/login-item policy, and schedules update checks.
+5. `start` checks legacy migration, reports an update that did not install, sets
+   a non-default username from `NSFullUserName`, starts networking, requests
+   notification permission, loads history, starts timers, applies
+   dock/login-item policy, and schedules update checks. Migration comes first
+   because it is offered only while no config exists, and the username save is
+   what creates one.
 6. The main `Window` hosts `ContentView`, which contains `NavigationSplitView`
    with `SidebarView` and `ChatView`.
 7. `MenuBarExtra` remains available after the main window closes and can reopen
@@ -119,12 +123,14 @@ Use [FILE_MAP.md](FILE_MAP.md) for the detailed inventory.
 ### Windows
 
 1. `App.OnLaunched` claims `SingleInstance`. If a copy is already running, this
-   one asks it to show its window and exits; otherwise it creates and activates
-   `MainWindow`.
+   one asks it to show its window and exits; otherwise `StartupCheck` makes sure
+   the key, config and history are loaded (see Data That Cannot Be Read), and it
+   creates and activates `MainWindow`.
 2. `MainWindow` creates `AppModel` with the current `DispatcherQueue`.
-3. `AppModel.Start` logs crypto runtime diagnostics, sets a non-default username
-   from `Environment.UserName`, starts networking, registers notifications, loads
-   history, starts timers, checks migration, and schedules update checks.
+3. `AppModel.Start` logs crypto runtime diagnostics, checks migration, reports an
+   update that did not install, sets a non-default username from
+   `Environment.UserName`, starts networking, registers notifications, loads
+   history, starts timers, and schedules update checks.
 4. `MainWindow` owns sidebar, content frame, contacts/settings dialogs, archived
    page, and tray commands.
 5. `AppWindow.Closing` hides to tray when `close_to_tray` is enabled unless the
@@ -337,6 +343,23 @@ AAD = "history-v1"
 The history file is local-only; it is not sent across the network.
 
 ## Persistence Architecture
+
+### Data That Cannot Be Read
+
+`StartupCheck` runs before anything opens a port or saves a file: in `App.init`
+on macOS, in `App.OnLaunched` on Windows. It checks the identity key, then the
+config, then the history. If one is there but cannot be read, it says which and
+offers to try again or quit. It never continues with a new key or an empty file.
+
+Damage it can work around (a restored backup, entries left out, a new key made
+because the old one was gone) does not stop the start. `StartupNotices` collects
+those and shows them once the window is up.
+
+Files are read and written through `SafeFile`; the rules are in PROTOCOL.md →
+Local File Safety. History is saved in the background, so whatever ends the
+process calls `flush`/`Flush` with a limit of 3 seconds: `applicationWillTerminate`
+and the updater on macOS; `App.ReleaseInstance`, `ProcessExit` and
+`SessionEnding` on Windows.
 
 ### ConfigStore
 
@@ -1126,25 +1149,37 @@ Covered by `UpdateNotesTests` on both platforms.
 
 1. Query releases (`per_page=100`).
 2. Pick the highest-version macOS ZIP asset.
-3. Fetch SHA256 sidecar when available.
-4. Download to app-data staging.
-5. Verify size and SHA256.
-6. Extract `.app`.
-7. Write helper shell script.
-8. Spawn helper, terminate current app, replace bundle, clear quarantine,
-   verify codesign best-effort, re-register Launch Services, relaunch.
+3. Fetch the SHA256 sidecar: the one the feed listed, then the per-platform
+   release's. Without one, stop and say so.
+4. Download to app-data staging and verify the SHA256.
+5. Extract the `.app`, copy it next to the installed one, clear quarantine, and
+   check its signature and bundle id. Until here the running app is untouched
+   and any failure is shown in it.
+6. Spawn the helper script and terminate. The helper moves the old app aside,
+   moves the new one in, re-registers Launch Services and relaunches. If a step
+   fails it puts the old app back and relaunches that.
+7. The next launch reports an update that did not take (`pending.json` and
+   `failure.txt` in the staging directory).
 
 ### Windows Update Install
 
 1. Query releases (`per_page=100`).
 2. Pick the highest-version Windows installer EXE.
-3. Fetch SHA256 sidecar when available.
-4. Download to app-data staging.
-5. Verify size and SHA256.
-6. Acquire install lock.
-7. Kill other `LanMessenger` processes.
-8. Launch Inno Setup installer with elevation and silent flags.
-9. Exit current process so files can be replaced.
+3. Acquire the install lock and check disk space.
+4. Fetch the SHA256 sidecar, as on macOS. Without one, stop and say so.
+5. Download to app-data staging, giving up when nothing arrives for 60 seconds,
+   and verify the SHA256.
+6. Kill other `LanMessenger` processes.
+7. Launch the Inno Setup installer with elevation and silent flags. If it does
+   not start, or stops with an error within two seconds, this version stays open
+   and shows why.
+8. Start a hidden PowerShell script that waits for the installer and opens the
+   app if it is not running by then, and exit so files can be replaced.
+9. The next launch reports an update that did not take (`pending.json` in the
+   staging directory).
+
+Inno Setup does not put files back that it had already replaced when it stops
+half way. The disk space check covers the likeliest reason for that.
 
 ## Packaging Architecture
 
@@ -1240,9 +1275,11 @@ CI diagnostics:
 | File transfer freezes UI | progress spam or main-thread file I/O | progress throttling, chunk queues |
 | Received file missing | inbox permission, temp rename failure | `FileTransferStore`, inbox path, disk space |
 | History disappears after key import | wrong local private key | migration choice, secure store, `history.enc` |
+| App opens with a message that its key, settings or history can't be read | locked or denied Keychain, DPAPI failure, file permissions | the reason in the message, `client.log`; nothing was changed, so fix the cause and try again |
+| `*.unreadable-*` files in app data | a damaged file was set aside | `client.log` around that time; the copy is the original, byte for byte |
 | Windows startup crash on clean machine | VC++ runtime/libsodium/PRI resources | app-local DLLs, Inno redist, `.pri` publish target |
 | macOS app launches with generic icon | asset catalog or AppIcon.icns issue | `generate_icon.py`, `validate-bundle.sh` |
-| Updater downloads but refuses install | SHA256/size mismatch or wrong asset | update log, release assets/sidecars |
+| Updater refuses to install | SHA256 mismatch, or no sidecar on the per-platform release | update log, release assets/sidecars |
 | Combined release missing one platform | sibling build not done or platform release missing | `release.yml`, platform pre-releases |
 
 ## Extending The System

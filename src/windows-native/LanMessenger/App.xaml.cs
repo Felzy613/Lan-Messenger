@@ -17,8 +17,21 @@ public partial class App : Application
     /// <summary>Called once a quitting copy has let go of the port, so a relaunch is not turned away.</summary>
     public static void ReleaseInstance()
     {
+        // The next copy reads the history as soon as it has the name.
+        FlushHistory();
         _instance?.Dispose();
         _instance = null;
+    }
+
+    private static bool _dataLoaded;
+
+    // History is written in the background, so whatever ends the process has to
+    // wait for the last save.
+    private static void FlushHistory()
+    {
+        if (!_dataLoaded) return;
+        try { LanMessenger.Core.Persistence.HistoryStore.Shared.Flush(TimeSpan.FromSeconds(3)); }
+        catch (Exception ex) { LogException("FlushHistory", ex); }
     }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -90,9 +103,24 @@ public partial class App : Application
 
         try
         {
+            // Also before anything opens a port: without the real key, config
+            // and history this copy would overwrite them.
+            if (!StartupCheck.Run())
+            {
+                ReleaseInstance();
+                Environment.Exit(0);
+                return;
+            }
+            _dataLoaded = true;
+            // Signing out, and Environment.Exit, which the updater uses, go
+            // through neither of the window's ways to quit.
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => FlushHistory();
+            Microsoft.Win32.SystemEvents.SessionEnding += (_, _) => FlushHistory();
+
             var window = new MainWindow();
             MainWindow = window;
             window.Activate();
+            LanMessenger.Core.Services.StartupNotices.Present();
             _instance.OnShowRequested(() =>
                 window.DispatcherQueue.TryEnqueue(window.ShowWindowFromTray));
         }

@@ -424,6 +424,25 @@ Use the smallest sufficient set for the change:
   reopened from New Message.
 - Do not downgrade message status from `Read` or `Delivered` to `Sent`.
 - Do not store private keys in config JSON.
+- Do not treat "could not read it" as "there is none" for the identity key,
+  `config.json` or `history.enc`. All three did, on both platforms: a locked
+  Keychain or a DPAPI error made a new identity over the old one, and one bad
+  field emptied the config or the history, which the next save made permanent.
+  A key is created only when the store says none exists; the files go through
+  `SafeFile`, and `loadFailure`/`LoadFailure` blocks saving. `StartupCheck`
+  stops the launch for what cannot be read, so it must run before anything
+  touches the network or saves. Covered by `DataSafetyTests` on both platforms.
+- Do not let `LanLogger` use `ConfigStore`, `HistoryStore` or `KeyManager`. They
+  log while their `Shared` is still being made, and a logger that asks one of
+  them for its folder then gets null and throws from a type initializer, so the
+  app cannot start: the first `SafeFile` build did this at every launch with a
+  damaged `config.json`, with a green suite, because in a test run the logger has
+  a folder of its own. The folder comes from `AppDataFolder`, which uses no other
+  class. Covered by `TheLoggerNeedsNoneOfTheStoresThatLogWhileLoading`.
+- Do not save the config before the Python-import check in
+  `AppModel.start()`/`Start()`. The import is offered only while no config
+  exists, and the username fallback used to create one a few lines earlier, so
+  the offer never appeared.
 - Do not switch discovery to TCP or frame UDP packets.
 - Do not rely on internet reachability for LAN availability.
 - Do not regress presence to a single `now - last_seen` comparison, and do not
@@ -767,8 +786,8 @@ Use the smallest sufficient set for the change:
   open the real key, and a save during a test wrote a 1970-dated thread under
   `192.168.99.77` into a user's actual history. `HistoryStore` points itself at a
   temp file when XCTest/MSTest is loaded; keep new persistence singletons behind
-  the same guard — `TestIsolation` on both platforms, which `ConfigStore` and the
-  logger use too.
+  the same guard — `TestIsolation` on both platforms, which `ConfigStore`,
+  `KeyManager` and the logger use too.
 - Do not let the test suites write the real logs. Only the logger's own tests
   set `_testLogDirectoryOverride`/`TestLogDirectoryOverride`; every
   `MessagingService` and remote-desktop test logs through the default, so
@@ -905,7 +924,15 @@ Use the smallest sufficient set for the change:
   leaves a dangling `fragmented`-without-`final` that desyncs their reassembler
   permanently. Drop the queued frame, which is also the staler one.
 - Do not remove SHA256 sidecar support from updaters; combined releases may only
-  expose installer assets while sidecars live on per-platform releases.
+  expose installer assets while sidecars live on per-platform releases. The
+  checksum is required: without a match nothing is installed, so a per-platform
+  release must never be published without its `.sha256`.
+- Do not let the updater give up the running version before the new one is
+  known to be good. macOS prepares and checks the new app beside the old one and
+  its helper script puts the old one back on any failure; Windows exits only
+  once the installer is really running, and a script reopens the app if the
+  installer fails. The app that did the update is gone by then, so the *next*
+  launch reports the failure. Covered by `UpdateSafetyTests` on both platforms.
 - Do not make the only capture of SwiftUI's `openWindow` action live in
   `ContentView`. If the app relaunches with its window scene unmaterialised —
   a login-item start, or a restore of a session whose window was closed with the

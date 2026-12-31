@@ -141,6 +141,7 @@ GitHub release update checks.
 | Config | `~/Library/Application Support/LanMessenger/config.json` | `%APPDATA%\LanMessenger\config.json` |
 | Private key | Keychain service `com.dave.lanmessenger`, account `privateKey` | DPAPI-protected `%APPDATA%\LanMessenger\private.key.dpapi` |
 | History | `~/Library/Application Support/LanMessenger/history.enc` | `%APPDATA%\LanMessenger\history.enc` |
+| Backups | `config.json.bak` and `history.enc.bak` beside them; a damaged file is kept as `<name>.unreadable-<date>` | Same |
 | Received files | Configured inbox or `Received/` under app data | Configured inbox or `Received\` under app data |
 | Logs | `~/Library/Application Support/LanMessenger/Logs/client.log` (5 MiB rolling, gzipped archives) | `%APPDATA%\LanMessenger\Logs\client.log` (5 MiB rolling, gzipped archives) |
 | Update staging | `~/Library/Application Support/LanMessenger/Updates/` | `%APPDATA%\LanMessenger\Updates\` |

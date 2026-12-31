@@ -322,6 +322,11 @@ final class AppModel: ObservableObject {
             self?.beginHosting(sessionID: sessionID, media: media)
         }
 
+        // Before anything saves the config: the offer is only made while there
+        // is none, and the name below is the first thing that would create it.
+        checkMigration()
+        reportPreviousUpdate()
+
         // First launch: replace the bare "User" default with the system's full
         // name so peers immediately see something meaningful instead of "User".
         if ConfigStore.shared.config.username == "User" {
@@ -357,7 +362,6 @@ final class AppModel: ObservableObject {
         migrateConversationLists()
         loadHistory()
         startPeerTimeoutTimer()
-        checkMigration()
         applyDockPolicy()
         reconcileLoginItem()
         scheduleAutoUpdateCheck()
@@ -447,24 +451,58 @@ final class AppModel: ObservableObject {
     // MARK: - Migration
 
     private func checkMigration() {
-        guard ConfigStore.shared.needsMigration else { return }
-        let keyBytes = ConfigStore.shared.importPythonConfig()
-        pendingImportKeyData = keyBytes
+        let store = ConfigStore.shared
+        if store.needsMigration { store.importPythonConfig() }
+        guard store.config.pythonImportPending == true, let key = store.pythonPrivateKey() else { return }
+        pendingImportKeyData = key
         showMigrationPrompt = true
     }
 
     func acceptMigrationWithExistingKey() {
-        if let keyData = pendingImportKeyData {
-            try? KeyManager.shared.importFromBase64(keyData.base64EncodedString())
-        }
         showMigrationPrompt = false
+        guard let keyData = pendingImportKeyData else { return }
         pendingImportKeyData = nil
+        do {
+            try KeyManager.shared.importFromBase64(keyData.base64EncodedString())
+        } catch {
+            // Still pending in the config, so the question returns next launch.
+            presentImportProblem("Your existing identity could not be imported",
+                                 "\(error.localizedDescription)\n\nNothing was changed. "
+                                    + "LAN Messenger will ask again the next time it opens.")
+            return
+        }
+        let historyURL = ConfigStore.shared.pythonHistoryURL
+        let imported = HistoryStore.shared.importPythonHistory(from: historyURL, key: KeyManager.shared.privateKey)
+        // Even with nothing to import: what is on disk is still encrypted
+        // under the key that was just replaced.
+        HistoryStore.shared.save()
+        HistoryStore.shared.flush(timeout: 5)
+        ConfigStore.shared.finishPythonImport()
+        removeOwnContact()
         loadHistory()
+        if !imported {
+            presentImportProblem("Your old messages could not be imported",
+                                 "Your identity and contacts were imported, but the old history file could not be read. "
+                                    + "It is still at \(historyURL.path).")
+        }
     }
 
     func acceptMigrationWithFreshKey() {
         showMigrationPrompt = false
         pendingImportKeyData = nil
+        ConfigStore.shared.finishPythonImport()
+    }
+
+    // After the sheet that asked the question has closed.
+    private func presentImportProblem(_ title: String, _ text: String) {
+        NetLogger.error("Migration", "\(title): \(text)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            let alert = NSAlert()
+            alert.messageText = title
+            alert.informativeText = text
+            alert.alertStyle = .warning
+            alert.runModal()
+        }
     }
 
     // MARK: - Remote desktop
@@ -1352,6 +1390,14 @@ final class AppModel: ObservableObject {
         updateCheckTimer = Timer.scheduledTimer(withTimeInterval: 6 * 60 * 60, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.checkForUpdates(silent: true) }
         }
+    }
+
+    // The app quits to be replaced, so an update that went wrong can only be
+    // reported by the next launch.
+    private func reportPreviousUpdate() {
+        guard let failure = UpdateService.shared.finishPreviousUpdate() else { return }
+        updateProgress = .failed(failure)
+        StartupNotices.add(failure)
     }
 
     func checkForUpdates(silent: Bool) {

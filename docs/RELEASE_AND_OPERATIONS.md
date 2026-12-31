@@ -295,11 +295,13 @@ It:
 
 Updater service: `src/macos/LanMessenger/Core/Services/UpdateService.swift`
 
-Checks GitHub releases and chooses a macOS ZIP. It verifies size and SHA256 when
-a sidecar exists. It writes a helper shell script to the update staging directory.
-The helper waits for the current PID to exit, moves the old app aside, installs
-the new app with `ditto`, clears quarantine, verifies codesign best-effort,
-re-registers Launch Services, relaunches, and deletes backup on success.
+Checks GitHub releases and chooses a macOS ZIP. It requires a matching SHA256
+from the release's sidecar. The new app is extracted, copied next to the
+installed one and has its signature and bundle id checked while the current app
+is still running. A helper shell script in the staging directory then waits for
+the current PID to exit, moves the old app aside, moves the new one in,
+re-registers Launch Services, relaunches, and deletes the old app. If a step
+fails it puts the old app back and relaunches that, and the app says why.
 
 Logs:
 
@@ -314,10 +316,13 @@ or the configured logs directory from `ConfigStore`.
 Updater service:
 `src/windows-native/LanMessenger/Core/Services/UpdateService.cs`
 
-Checks GitHub releases and chooses a Windows installer EXE. It verifies size and
-SHA256 when a sidecar exists. It uses a staging lock to prevent concurrent
-installs, kills other `LanMessenger` processes, removes Zone.Identifier, launches
-the installer elevated with silent flags, and exits the current process.
+Checks GitHub releases and chooses a Windows installer EXE. It requires a
+matching SHA256 from the release's sidecar. It uses a staging lock to prevent
+concurrent installs, kills other `LanMessenger` processes, removes
+Zone.Identifier, launches the installer elevated with silent flags, and exits
+once the installer is known to be running. `relaunch.ps1` in the staging
+directory reopens the app if the installer finishes without doing so, and that
+launch reports an update that was not installed.
 
 Logs:
 
@@ -460,11 +465,13 @@ Check:
 
 Check:
 
-- release assets and sidecars;
+- release assets and sidecars. The updaters refuse a download without a matching
+  checksum, so a per-platform release published without its `.sha256` cannot be
+  installed from inside the app;
 - selected asset name;
 - SHA256 sidecar content format;
-- file size thresholds;
-- staging directory permissions;
+- staging directory permissions, and `pending.json` left in it by an update that
+  did not finish;
 - macOS helper script log or Windows installer log;
 - whether the current app can terminate.
 

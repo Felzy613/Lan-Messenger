@@ -12,8 +12,8 @@ import Foundation
 /// user attaches to a bug report. XCTest is never linked into the app, so its
 /// presence is an unambiguous signal.
 ///
-/// Every persistence singleton — `HistoryStore`, `ConfigStore`, `NetLogger` —
-/// resolves its location through this. A new one must too.
+/// Every persistence singleton — `HistoryStore`, `ConfigStore`, `NetLogger`,
+/// `KeyManager` — resolves its location through this. A new one must too.
 enum TestIsolation {
 
     static let isActive: Bool = NSClassFromString("XCTestCase") != nil

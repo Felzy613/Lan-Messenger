@@ -116,6 +116,7 @@ state for the app.
 
 | Path | Purpose |
 |---|---|
+| `src/macos/LanMessenger/App/StartupCheck.swift` | Makes sure the key, config and history are loaded before anything else runs, offering to try again or quit; also `StartupNotices`, the data problems shown once the window is up. |
 | `src/macos/LanMessenger/App/LanMessengerApp.swift` | SwiftUI app entry, AppKit delegate, dock policy, window controller, main split view, menu-bar extra, and migration prompt. |
 
 ## macOS Protocol Layer
@@ -132,7 +133,7 @@ state for the app.
 
 | Path | Purpose |
 |---|---|
-| `src/macos/LanMessenger/Core/Crypto/KeyManager.swift` | Loads, creates, saves, and imports the X25519 private key in Keychain. |
+| `src/macos/LanMessenger/Core/Crypto/KeyManager.swift` | The X25519 private key in Keychain: created only when none exists, never replaced because it could not be read. Tests get an in-memory store. |
 | `src/macos/LanMessenger/Core/Crypto/SessionCrypto.swift` | X25519/HKDF/AES-GCM message and file chunk encryption/decryption. |
 | `src/macos/LanMessenger/Core/Crypto/HistoryCrypto.swift` | Local encrypted history key derivation, encryption, and decryption. |
 | `src/macos/LanMessenger/Core/Crypto/RemoteSessionCrypto.swift` | Remote-desktop media handshake: Noise-KK-shaped triple DH over the pinned identity keys, transcript binding, role-selected directional keys, counter nonces, and key confirmation. Separate from `SessionCrypto` because media crypto is long-lived, directional and forward-secret where message crypto is one-shot. Carries hand-rolled canonical JSON — Foundation escapes `/`, which would diverge from the C# transcript by a byte. |
@@ -192,9 +193,10 @@ untestable; everything above it runs against in-memory doubles. See
 
 | Path | Purpose |
 |---|---|
+| `src/macos/LanMessenger/Core/Persistence/SafeFile.swift` | Reads and writes one data file without losing it: missing versus unreadable, retries, atomic save, `.bak`, and dated copies of damaged files. Mirror of `SafeFile.cs`. |
 | `src/macos/LanMessenger/Core/Persistence/ConfigStore.swift` | App config schema, app-data paths, save/load, inbox/log/update directories, and legacy Python config migration. |
 | `src/macos/LanMessenger/Core/Persistence/HistoryStore.swift` | Encrypted message history keyed by conversation id, per-peer cap, read-receipt flags, status updates, deletion, the one-time address→key re-filing at load, and the test-mode temp-file guard. |
-| `src/macos/LanMessenger/Core/Persistence/TestIsolation.swift` | Whether this process is an XCTest run, and the per-process temp paths that `HistoryStore`, `ConfigStore` and `NetLogger` use instead of Application Support when it is. Mirror of `TestIsolation.cs`. |
+| `src/macos/LanMessenger/Core/Persistence/TestIsolation.swift` | Whether this process is an XCTest run, and the per-process temp paths that `HistoryStore`, `ConfigStore` and `NetLogger` use instead of Application Support when it is. `KeyManager` uses it to stay out of the Keychain. Mirror of `TestIsolation.cs`. |
 | `src/macos/LanMessenger/Core/Persistence/PeerID.swift` | Conversation ids: what a peer identity key is, the `ip:<address>` legacy form, and the pure migration (`resolve`, `rekey`, `merge`) that re-files address-named history. Mirror of `PeerId.cs`. |
 | `src/macos/LanMessenger/Core/Persistence/MessageStatus.swift` | Central monotonic message-status ranking. |
 | `src/macos/LanMessenger/Core/Persistence/FileTransferStore.swift` | Incoming temp file state, outgoing queues, active transfer tracking, and final filename deduplication. |
@@ -206,7 +208,7 @@ untestable; everything above it runs against in-memory doubles. See
 | `src/macos/LanMessenger/Core/Services/MessagingService.swift` | Text send/receive, typing, receipts, pending message retry, reply metadata, and status updates. |
 | `src/macos/LanMessenger/Core/Services/FileTransferService.swift` | File send/receive, encrypted chunks, ordered background writes, queued retry, and progress callbacks. |
 | `src/macos/LanMessenger/Core/Services/NotificationService.swift` | UserNotifications wrapper for message and file notifications. |
-| `src/macos/LanMessenger/Core/Services/UpdateService.swift` | GitHub release checks, ZIP download, SHA256 verification, extraction, helper script install, and relaunch. Also builds the in-app changelog (`stripReleasePageSections` + `mergedReleaseNotes`), which merges every release between the installed build and the offered one. |
+| `src/macos/LanMessenger/Core/Services/UpdateService.swift` | GitHub release checks, ZIP download, required SHA256 verification, extraction and checks beside the installed app, the helper script that swaps the apps or puts the old one back, and the report after a failed update. Also builds the in-app changelog (`stripReleasePageSections` + `mergedReleaseNotes`), which merges every release between the installed build and the offered one. |
 | `src/macos/LanMessenger/Core/Services/LoginItemService.swift` | macOS 13+ launch-at-login management through `SMAppService.mainApp`. |
 | `src/macos/LanMessenger/Core/Services/NetLogger.swift` | Structured network logger to app-data log file and `os_log`. Owns the `LogChannel` enum, from which the bug-report export bundle is derived. |
 | `src/macos/LanMessenger/Core/Services/CrashReporter.swift` | Uncaught-exception and fatal-signal handlers; abnormal-termination marker. |
@@ -258,6 +260,8 @@ untestable; everything above it runs against in-memory doubles. See
 | `src/macos/LanMessengerTests/AvatarPaletteTests.swift` | The avatar palette, and each name's hash and slot, against `avatar_palette_vector.json`. Mirrors `AvatarPaletteTests.cs`. |
 | `src/macos/LanMessengerTests/TestIsolationTests.swift` | A test run's logs, config and history paths resolve to scratch, never to Application Support, including the logger with no override set. Mirrors `TestIsolationTests.cs`. |
 | `src/macos/LanMessengerTests/PeerIDTests.swift` | Conversation-id migration (what it refuses to guess, merging, idempotence, the shared vector) and the claimed-sender binding for unencrypted packets. Mirrors `PeerIdTests.cs`. |
+| `src/macos/LanMessengerTests/DataSafetyTests.swift` | Failed reads and writes of the key, config and history lose nothing: backups, dated copies, partial damage, flush order, startup order, and the Python import. Mirrors `DataSafetyTests.cs`. |
+| `src/macos/LanMessengerTests/UpdateSafetyTests.swift` | Checksum lookup and refusal, and the real helper script run against stand-in apps, including every rollback. |
 | `src/macos/LanMessengerTests/ConfigStoreTests.swift` | Config and filename sanitization tests. |
 | `src/macos/LanMessengerTests/DockPolicyGuardTests.swift` | Guards the Dock-presence invariant: an AppKit promotion back to `.regular` must be corrected, and a policy that already matches must be left alone. |
 | `src/macos/LanMessengerTests/CryptoTests.swift` | Session/history crypto round trips and known vector tests. |
@@ -320,7 +324,8 @@ untestable; everything above it runs against in-memory doubles. See
 | `src/windows-native/LanMessenger/app.manifest` | Windows app manifest. |
 | `src/windows-native/LanMessenger/App.xaml` | WinUI application resource root: merges `XamlControlsResources` then `Styles/Glass.xaml`. |
 | `src/windows-native/LanMessenger/Styles/Glass.xaml` | Hand-written glass recipes: `GlassSurfaceStyle`, the icon, primary, send, glass, danger, plain, pill and row button templates, `GlassDialogStyle` (a full `ContentDialog` template) and `GlassScrollingDialogStyle` (the same on an opaque ground), `GlassTextFieldStyle` and `GlassSearchFieldStyle` (`TextBox` templates), `GlassRowToggleStyle`, `GlassListItemStyle` (a `ListViewItem` template), `GlassSettingsGroupStyle`. Merges the generated `GlassTokens.xaml` itself. |
-| `src/windows-native/LanMessenger/App.xaml.cs` | WinUI app startup, binding/resource diagnostics, unhandled exception capture, crash log and message box. |
+| `src/windows-native/LanMessenger/StartupCheck.cs` | Makes sure the key, config and history are loaded before the main window exists, offering to try again or quit. Mirror of `StartupCheck.swift`. |
+| `src/windows-native/LanMessenger/App.xaml.cs` | WinUI app startup, the history flush on every way out, binding/resource diagnostics, unhandled exception capture, crash log and message box. |
 | `src/windows-native/LanMessenger/MainWindow.xaml` | Main shell layout: the app-drawn title bar row, sidebar/content columns, toolbar buttons, and tray icon. |
 | `src/windows-native/LanMessenger/MainWindow.xaml.cs` | Window shell behavior, dialog orchestration, chat/archive page reuse, migration dialog, tray lifecycle, the taskbar unread-count overlay icon (`ITaskbarList3.SetOverlayIcon`), and the tray icon's red-dot badge swap (`TrayIcon.IconSource`) — both driven by `AppModel.TotalUnreadCount`. |
 
@@ -349,7 +354,7 @@ untestable; everything above it runs against in-memory doubles. See
 
 | Path | Purpose |
 |---|---|
-| `src/windows-native/LanMessenger/Core/Crypto/KeyManager.cs` | Loads, creates, saves, and imports X25519 private key protected by DPAPI. |
+| `src/windows-native/LanMessenger/Core/Crypto/KeyManager.cs` | The X25519 private key, protected by DPAPI: created only when no file exists, never replaced because it could not be read. Tests get an in-memory store. |
 | `src/windows-native/LanMessenger/Core/Crypto/SessionCrypto.cs` | NSec X25519/HKDF/AES-GCM message and file chunk encryption/decryption. |
 | `src/windows-native/LanMessenger/Core/Crypto/HistoryCrypto.cs` | Local encrypted history key derivation, encryption, and decryption. |
 | `src/windows-native/LanMessenger/Core/Crypto/RemoteSessionCrypto.cs` | Mirror of the macOS remote-desktop handshake. NSec for X25519 only; BCL `HKDF.DeriveKey` for derivation. Hand-rolled canonical JSON — `System.Text.Json` escapes `/` and non-ASCII, which would diverge from the Swift transcript. |
@@ -420,9 +425,11 @@ them honest. See [REMOTE_DESKTOP.md](REMOTE_DESKTOP.md).
 
 | Path | Purpose |
 |---|---|
+| `src/windows-native/LanMessenger/Core/Persistence/AppDataFolder.cs` | Where the app-data folder is. Uses no other class, because the logger needs it while the stores are still loading. |
+| `src/windows-native/LanMessenger/Core/Persistence/SafeFile.cs` | Reads and writes one data file without losing it: missing versus unreadable, retries, atomic save, `.bak`, and dated copies of damaged files. Mirror of `SafeFile.swift`. |
 | `src/windows-native/LanMessenger/Core/Persistence/ConfigStore.cs` | App config schema, app-data paths (the log directory defers to `LanLogger`), save/load, and legacy Python config migration. |
 | `src/windows-native/LanMessenger/Core/Persistence/HistoryStore.cs` | Encrypted history keyed by conversation id, cap, read flags, status updates, deletion, the one-time address→key re-filing at load, and the test-mode temp-file guard. |
-| `src/windows-native/LanMessenger/Core/Persistence/TestIsolation.cs` | Whether this process is an MSTest run, and the per-process temp paths that `HistoryStore`, `ConfigStore` and `LanLogger` use instead of `%APPDATA%` when it is. Mirror of `TestIsolation.swift`. |
+| `src/windows-native/LanMessenger/Core/Persistence/TestIsolation.cs` | Whether this process is an MSTest run, and the per-process temp paths that `HistoryStore`, `ConfigStore` and `LanLogger` use instead of `%APPDATA%` when it is. `KeyManager` uses it to stay away from the real key file. Mirror of `TestIsolation.swift`. |
 | `src/windows-native/LanMessenger/Core/Persistence/PeerId.cs` | Conversation ids and the pure address→key migration. Mirror of `PeerID.swift`. |
 | `src/windows-native/LanMessenger/Core/Persistence/MessageStatus.cs` | Central monotonic message-status ranking. |
 | `src/windows-native/LanMessenger/Core/Persistence/FileTransferStore.cs` | Incoming temp files, outgoing queues, active transfer state, and final filename dedupe. |
@@ -436,7 +443,8 @@ them honest. See [REMOTE_DESKTOP.md](REMOTE_DESKTOP.md).
 | `src/windows-native/LanMessenger/Core/Services/FileTransferService.cs` | File send/receive, encrypted chunks, per-transfer channels, queued retry, and progress callbacks. |
 | `src/windows-native/LanMessenger/Core/Services/NotificationService.cs` | Windows toast notification wrapper. Each toast names its conversation, and `Activated` reports a click inside the running process. |
 | `src/windows-native/LanMessenger/Core/Services/SingleInstance.cs` | Keeps the app to one copy per Windows session, using a named mutex and event; a second launch shows the first one's window. |
-| `src/windows-native/LanMessenger/Core/Services/UpdateService.cs` | GitHub release checks, EXE download, SHA256 verification, elevated silent installer handoff, and exit. Also builds the in-app changelog (`StripReleasePageSections` + `MergedReleaseNotes`), which merges every release between the installed build and the offered one. |
+| `src/windows-native/LanMessenger/Core/Services/StartupNotices.cs` | Data problems found while starting, shown in a message box once the window is up. |
+| `src/windows-native/LanMessenger/Core/Services/UpdateService.cs` | GitHub release checks, EXE download with a stall limit, required SHA256 verification, elevated silent installer handoff, the script that reopens the app after a failed install, and the report after it. Also builds the in-app changelog (`StripReleasePageSections` + `MergedReleaseNotes`), which merges every release between the installed build and the offered one. |
 | `src/windows-native/LanMessenger/Core/Services/LanLogger.cs` | Structured log writer under `%APPDATA%\LanMessenger\Logs`. Owns the `LogChannel` enum, from which the bug-report export bundle is derived. |
 | `src/windows-native/LanMessenger/Core/Services/RelayClient.cs` | HTTP client for the cloud relay mailbox: store, fetch, and delete offline records. |
 | `src/windows-native/LanMessenger/Core/Services/RemoteDesktopService.cs` | App-facing surface for remote desktop: inbound `media_attach` adoption and control-packet handling. Mirror of the macOS service. |
@@ -503,6 +511,8 @@ them honest. See [REMOTE_DESKTOP.md](REMOTE_DESKTOP.md).
 | `src/windows-native/LanMessenger.Tests/TestIsolationTests.cs` | Mirror of the Swift suite: logs, config and history resolve to scratch under MSTest, never to `%APPDATA%`. |
 | `src/windows-native/LanMessenger.Tests/PeerIdTests.cs` | Mirror of the Swift conversation-id and claimed-sender suites, against the shared vector. |
 | `src/windows-native/LanMessenger.Tests/ClipboardAttachmentsTests.cs` | Ctrl+V paste precedence and pasted-image filename safety. |
+| `src/windows-native/LanMessenger.Tests/DataSafetyTests.cs` | Mirror of the Swift suite, with file locks and DPAPI files in temp. |
+| `src/windows-native/LanMessenger.Tests/UpdateSafetyTests.cs` | Checksum lookup and refusal, stalled downloads, the report after an update, and the relaunch script run against a stand-in app. |
 | `src/windows-native/LanMessenger.Tests/ConfigStoreTests.cs` | Config and filename sanitization tests. |
 | `src/windows-native/LanMessenger.Tests/CryptoTests.cs` | Session/history crypto round trips and known vector tests. |
 | `src/windows-native/LanMessenger.Tests/FrameCodecTests.cs` | Frame codec and known frame tests. |
