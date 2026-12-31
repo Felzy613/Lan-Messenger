@@ -9,12 +9,15 @@ namespace LanMessenger.UI.Chat;
 
 public sealed partial class ComposerControl : UserControl
 {
-    public event Action<string>?                 Send;
+    /// Returns true when the text was taken and the box should be emptied.
+    public event Func<string, bool>?             Send;
     public event Action<bool>?                   TypingChanged;
     public event Action?                         AttachRequested;
     /// Raised when Ctrl+V carried files or a bitmap rather than text.
     /// File *drops* are handled by ChatPage, which covers the whole thread.
-    public event Action<IReadOnlyList<string>>?  FilesPasted;
+    /// Carries the conversation that was open when the user pasted: reading the
+    /// clipboard takes a while, and by then another one may be.
+    public event Action<string, IReadOnlyList<string>>? FilesPasted;
     public event Action?                         ScreenshotRequested;
     /// Raised on Escape — ChatPage uses it to back out of edit/reply mode.
     public event Action?                         CancelRequested;
@@ -29,6 +32,9 @@ public sealed partial class ComposerControl : UserControl
     // is a measurable contributor to UI hitches while typing.
     private DispatcherTimer? _typingIdleTimer;
     private bool             _isAttachmentPickerOpen;
+
+    /// The conversation being written to, set by ChatPage.
+    public string? ConversationId { get; set; }
 
     // Backing text for the composer input — used to save/restore per-conversation
     // drafts when the user switches peers without sending.
@@ -152,8 +158,10 @@ public sealed partial class ComposerControl : UserControl
         var text = InputBox.Text;
         if (string.IsNullOrWhiteSpace(text)) return;
         _typingIdleTimer?.Stop();
-        Send?.Invoke(text);
-        InputBox.Text = "";
+        // Emptied only when the text was taken. A message that was refused
+        // stays where it was typed, and after a saved edit the box already
+        // holds the draft that the edit had displaced.
+        if (Send?.Invoke(text) == true) InputBox.Text = "";
         SetTyping(false);
     }
 
@@ -243,6 +251,7 @@ public sealed partial class ComposerControl : UserControl
         var hasText         = view.Contains(StandardDataFormats.Text);
         var action = ClipboardAttachments.Decide(hasStorageItems, hasBitmap, hasText);
         if (action == PasteAction.InsertText) return;
+        if (ConversationId is not { } target) return;
 
         // Must be set before the first await: once this handler yields, the
         // TextBox has already decided whether to insert the clipboard text.
@@ -257,13 +266,13 @@ public sealed partial class ComposerControl : UserControl
                                  .Select(f => f.Path)
                                  .Where(p => !string.IsNullOrEmpty(p))
                                  .ToList();
-                if (paths.Count > 0) FilesPasted?.Invoke(paths);
+                if (paths.Count > 0) FilesPasted?.Invoke(target, paths);
             }
             else
             {
                 var reference = await view.GetBitmapAsync();
                 var path = await PastedImageWriter.SavePngAsync(reference);
-                if (path is not null) FilesPasted?.Invoke(new[] { path });
+                if (path is not null) FilesPasted?.Invoke(target, new[] { path });
             }
         }
         catch (Exception ex)

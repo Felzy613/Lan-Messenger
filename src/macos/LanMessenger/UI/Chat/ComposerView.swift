@@ -14,7 +14,7 @@ struct ComposerView: View {
     /// The in-progress draft that edit mode displaced, restored on cancel or
     /// after the edit is sent — entering edit mode must not eat what the user
     /// had already typed.
-    @State private var draftBeforeEdit = ""
+    @State private var editDraft = EditDraft()
     @State private var measuredHeight: CGFloat = 36
     @State private var typingTimer: Task<Void, Never>?
 
@@ -207,11 +207,10 @@ struct ComposerView: View {
         // and the id is what changes when a different message is picked.
         .onChange(of: editTarget?.id) { _ in
             if let target = editTarget {
-                draftBeforeEdit = draft
+                editDraft.begin(composerText: draft)
                 draft = target.text
-            } else {
-                draft = draftBeforeEdit
-                draftBeforeEdit = ""
+            } else if let restored = editDraft.end() {
+                draft = restored
             }
         }
         .onAppear {
@@ -352,7 +351,7 @@ struct ComposerView: View {
                 NetLogger.warn("Edit", "message no longer editable — keeping composer in edit mode")
                 return
             }
-            editTarget = nil        // onChange restores draftBeforeEdit
+            editTarget = nil        // onChange restores the draft
             model.sendTyping(false, toPeer: peerID)
             return
         }
@@ -368,7 +367,7 @@ struct ComposerView: View {
     /// message in the composer, so there has to be a way out that doesn't send.
     private func cancelComposerMode() {
         if editTarget != nil {
-            withAnimation { editTarget = nil }   // onChange restores draftBeforeEdit
+            withAnimation { editTarget = nil }   // onChange restores the draft
         } else if replyTarget != nil {
             withAnimation { replyTarget = nil }
         }
@@ -432,6 +431,7 @@ struct ComposerTextEditor: NSViewRepresentable {
         tv.textContainer?.widthTracksTextView = true
         tv.textContainer?.containerSize = NSSize(width: 100, height: CGFloat.greatestFiniteMagnitude)
         tv.isRichText = false
+        tv.allowsUndo = true   // off unless asked for, which left ⌘Z dead
         tv.font = .systemFont(ofSize: 14)
         tv.delegate = context.coordinator
         tv.textContainerInset = NSSize(width: 4, height: 6)
@@ -462,6 +462,11 @@ struct ComposerTextEditor: NSViewRepresentable {
         tv.onDropAttachments  = { paths in onPasteAttachments(paths) }
         if tv.string != text {
             tv.string = text
+            // The steps on the stack describe the text that was just replaced:
+            // undoing one now would edit the wrong characters, or bring back a
+            // message that has been sent.
+            tv.breakUndoCoalescing()
+            context.coordinator.undoManager.removeAllActions()
             context.coordinator.invalidateHeight(tv)
         }
     }
@@ -471,6 +476,11 @@ struct ComposerTextEditor: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ComposerTextEditor
         init(_ parent: ComposerTextEditor) { self.parent = parent }
+
+        /// The field's own stack rather than the window's, so that emptying it
+        /// leaves the undo steps of every other field alone.
+        let undoManager = UndoManager()
+        func undoManager(for view: NSTextView) -> UndoManager? { undoManager }
 
         func textDidChange(_ notification: Notification) {
             guard let tv = notification.object as? NSTextView else { return }

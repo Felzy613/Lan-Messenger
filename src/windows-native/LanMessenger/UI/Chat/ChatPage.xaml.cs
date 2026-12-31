@@ -293,7 +293,7 @@ public sealed partial class ChatPage : Page
     /// The in-progress draft that edit mode displaced, restored on cancel or
     /// after the edit is sent — entering edit mode must not eat what the user
     /// had already typed.
-    private string _draftBeforeEdit = "";
+    private readonly EditDraft _editDraft = new();
 
     public ChatPage()
     {
@@ -452,6 +452,7 @@ public sealed partial class ChatPage : Page
             Composer.Text = ip is not null && _model.Drafts.TryGetValue(ip, out var d) ? d : "";
 
         _boundConversationId = ip;
+        Composer.ConversationId = ip;
 
         // Reset reply state when switching peers.
         SetReplyTarget(null);
@@ -470,7 +471,7 @@ public sealed partial class ChatPage : Page
         MergeMessages();
 
         // Send read receipts for any unread incoming messages (clears the badge).
-        if (ip is not null) _model.MarkConversationRead(ip);
+        _model.MarkShownConversationRead();
 
         // Opening a conversation always lands on the newest message.
         DispatcherQueue.TryEnqueue(
@@ -647,11 +648,11 @@ public sealed partial class ChatPage : Page
                 DispatcherQueue.TryEnqueue(
                     DispatcherQueuePriority.Low, UpdateJumpToLatest);
 
-            // Auto-read newly-arrived incoming messages only while the window is
-            // visible — messages that arrive after the user hides to tray should
-            // not be silently marked read.
-            if (_model.IsWindowVisible && entries.Any(e => e.Incoming && !e.ReadReceiptSent))
-                _model.MarkConversationRead(_boundConversationId);
+            // Auto-read newly-arrived incoming messages only while the user could
+            // be reading them — not while the window is in the tray, behind
+            // another app, or showing the archive list.
+            if (entries.Any(e => e.Incoming && !e.ReadReceiptSent))
+                _model.MarkShownConversationRead();
             return;
         }
 
@@ -792,11 +793,12 @@ public sealed partial class ChatPage : Page
 
     // MARK: - Composer events
 
-    private void OnSend(string text)
+    // True when the composer should be emptied: see ComposerControl.DoSend.
+    private bool OnSend(string text)
     {
-        if (_model is null || _model.SelectedConversationId is null) return;
+        if (_model is null || _model.SelectedConversationId is null) return false;
         var trimmed = text.Trim();
-        if (trimmed.Length == 0) return;
+        if (trimmed.Length == 0) return false;
 
         if (EditTarget is { } editing)
         {
@@ -805,20 +807,20 @@ public sealed partial class ChatPage : Page
             if (!_model.EditMessage(editing, trimmed, _model.SelectedConversationId))
             {
                 LanLogger.Warn("Edit", "message no longer editable — keeping composer in edit mode");
-                Composer.Text = trimmed;
-                return;
+                return false;
             }
-            SetEditTarget(null);   // restores _draftBeforeEdit and the send glyph
-            return;
+            SetEditTarget(null);   // restores the draft and the send glyph
+            return false;
         }
 
         // If we're replying, find the original entry in the model's message list.
         MessageEntry? replyTo = null;
         if (ReplyTarget is not null) replyTo = ReplyTarget;
 
-        _model.SendMessage(trimmed, _model.SelectedConversationId, replyTo);
+        if (!_model.SendMessage(trimmed, _model.SelectedConversationId, replyTo)) return false;
         _model.Drafts.Remove(_model.SelectedConversationId);
         SetReplyTarget(null);
+        return true;
     }
 
     private void OnComposerCancel()
@@ -880,15 +882,16 @@ public sealed partial class ChatPage : Page
         }
     }
 
-    /// The single exit for every attachment route into this page — page drop,
-    /// composer paste, and (via ChatPage's own picker/screenshot flows) the
-    /// paperclip and camera buttons.
-    private void SendAttachments(IReadOnlyList<string> paths)
+    /// The single exit for a dropped or pasted attachment. Every attachment
+    /// route, the paperclip and camera buttons included, notes the conversation
+    /// before its first await and sends there: asking for the selected one
+    /// afterwards sent the file to whichever chat had been opened meanwhile.
+    private void SendAttachments(string targetPeer, IReadOnlyList<string> paths)
     {
-        if (_model is null || _model.SelectedConversationId is null) return;
-        LanLogger.Info("Attachment", $"sending {paths.Count} attachment(s) to {_model.SelectedConversationId}");
+        if (_model is null) return;
+        LanLogger.Info("Attachment", $"sending {paths.Count} attachment(s) to {targetPeer}");
         foreach (var p in paths)
-            _model.SendFile(p, _model.SelectedConversationId);
+            _model.SendFile(p, targetPeer);
     }
 
     // ── Thread-wide file drop ────────────────────────────────────────────────
@@ -1014,7 +1017,7 @@ public sealed partial class ChatPage : Page
     private async void Page_Drop(object sender, DragEventArgs e)
     {
         EndDragSession();
-        if (_model?.SelectedConversationId is null) return;
+        if (_model?.SelectedConversationId is not { } targetPeer) return;
         if (!e.DataView.Contains(StandardDataFormats.StorageItems))
         {
             LanLogger.Warn("Attachment", $"drop carried no files; formats=[{FormatsOf(e)}]");
@@ -1034,7 +1037,7 @@ public sealed partial class ChatPage : Page
                              .Select(f => f.Path)
                              .Where(p => !string.IsNullOrEmpty(p))
                              .ToList();
-            if (paths.Count > 0) SendAttachments(paths);
+            if (paths.Count > 0) SendAttachments(targetPeer, paths);
             else
                 LanLogger.Warn("Attachment",
                     $"drop produced no usable file paths from {items.Count} item(s) — folders are not sent");
@@ -1193,18 +1196,14 @@ public sealed partial class ChatPage : Page
 
         if (entry is null)
         {
-            if (EditTarget is not null)
-            {
-                Composer.Text = _draftBeforeEdit;
-                _draftBeforeEdit = "";
-            }
+            if (_editDraft.End() is { } draft) Composer.Text = draft;
             EditTarget = null;
             Composer.IsEditing = false;   // restore the send glyph on every exit path
             if (ReplyTarget is null) Composer.HideBanner();
             return;
         }
 
-        if (EditTarget is null) _draftBeforeEdit = Composer.Text;
+        _editDraft.Begin(Composer.Text);
         EditTarget = entry;
         Composer.Text = entry.Text;
         Composer.IsEditing = true;

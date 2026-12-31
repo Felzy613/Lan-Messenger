@@ -30,6 +30,10 @@ public sealed partial class MessageBubbleControl : UserControl
     // Cached MediaKind so Refresh() doesn't re-classify on every status update.
     private MediaKind _mediaKind = MediaKind.Other;
     private bool      _fileExists;
+    // Counted up whenever the picture is replaced. This control is reused for
+    // other rows, so a load that finishes late checks it is still wanted.
+    private int       _imageLoad;
+    private int       _chipLoad;
 
     public MessageBubbleControl()
     {
@@ -95,6 +99,7 @@ public sealed partial class MessageBubbleControl : UserControl
         MessageText.ClearValue(TextBlock.FontSizeProperty);   // back to the message style's 14
         MessageText.Foreground = Theme.BubbleTextBrush;
         ImagePreview.Source = null;
+        _imageLoad++;
 
         // Tail corner: radius-tail on the side that touches the next bubble in
         // the same run, radius-bubble everywhere else. Set once here rather
@@ -141,8 +146,9 @@ public sealed partial class MessageBubbleControl : UserControl
             }
             else if (_mediaKind == MediaKind.Image)
             {
-                ShowImageInline(Row.FilePath);
+                // First, because a picture that cannot be shown brings it back.
                 MessageText.Visibility = Visibility.Collapsed;
+                ShowImageInline(Row.FilePath);
             }
             else if (_mediaKind == MediaKind.Video)
             {
@@ -237,6 +243,7 @@ public sealed partial class MessageBubbleControl : UserControl
         // Reset all thumbnail/icon state.
         ReplyChipThumbnailBorder.Visibility = Visibility.Collapsed;
         ReplyChipImage.Source               = null;
+        _chipLoad++;
         ReplyChipImage.Visibility           = Visibility.Collapsed;
         ReplyChipIcon.Visibility            = Visibility.Collapsed;
 
@@ -248,25 +255,7 @@ public sealed partial class MessageBubbleControl : UserControl
         switch (kind)
         {
             case MediaKind.Image:
-                try
-                {
-                    var bmp = new BitmapImage
-                    {
-                        DecodePixelWidth  = 72,
-                        DecodePixelType   = DecodePixelType.Logical,
-                        // See ShowImageInline — must be set before UriSource.
-                        CreateOptions     = BitmapCreateOptions.IgnoreImageCache,
-                    };
-                    bmp.UriSource       = new Uri(path);
-                    ReplyChipImage.Source    = bmp;
-                    ReplyChipImage.Visibility = Visibility.Visible;
-                }
-                catch (Exception ex)
-                {
-                    LanLogger.Warn("MessageBubble", $"reply chip image load failed for {path}: {ex.Message}");
-                    ReplyChipIcon.Glyph      = GlyphPhoto;
-                    ReplyChipIcon.Visibility = Visibility.Visible;
-                }
+                ShowChipImage(path);
                 break;
 
             case MediaKind.Video:
@@ -281,11 +270,65 @@ public sealed partial class MessageBubbleControl : UserControl
         }
     }
 
+    private async void ShowChipImage(string path)
+    {
+        var load = _chipLoad;
+        try
+        {
+            var size = await ImageDecodeLimit.ReadSizeAsync(path);
+            if (load != _chipLoad) return;
+            if (ImageDecodeLimit.For(size, ImageDecodeLimit.ChipPixels) is not { } decode)
+            {
+                ShowChipPhotoIcon();
+                return;
+            }
+            var bmp = new BitmapImage
+            {
+                DecodePixelWidth  = decode.Width,
+                DecodePixelHeight = decode.Height,
+                DecodePixelType   = DecodePixelType.Logical,
+                // See ShowImageInline — must be set before UriSource.
+                CreateOptions     = BitmapCreateOptions.IgnoreImageCache,
+            };
+            bmp.UriSource             = new Uri(path);
+            ReplyChipImage.Source     = bmp;
+            ReplyChipImage.Visibility = Visibility.Visible;
+        }
+        catch (Exception ex)
+        {
+            LanLogger.Warn("MessageBubble", $"reply chip image load failed for {path}: {ex.Message}");
+            if (load == _chipLoad) ShowChipPhotoIcon();
+        }
+    }
+
+    // Decoding happens after the load returns, so a file that is not really a
+    // picture is reported by the Image element and never reaches the catch
+    // blocks around it. Unhandled, it left an empty bubble. On the element, not
+    // the bitmap: this control is reused for other rows, and the element only
+    // speaks for the picture it is showing.
+    private void ImagePreview_ImageFailed(object sender, ExceptionRoutedEventArgs e)
+    {
+        if (ImagePreview.Source is null) return;
+        LanLogger.Warn("MessageBubble", $"inline image decode failed for {Row?.FilePath}: {e.ErrorMessage}");
+        ShowAsPlainFile();
+    }
+
+    private void ReplyChipImage_ImageFailed(object sender, ExceptionRoutedEventArgs e)
+    {
+        if (ReplyChipImage.Source is not null) ShowChipPhotoIcon();
+    }
+
+    private void ShowChipPhotoIcon()
+    {
+        ReplyChipImage.Visibility = Visibility.Collapsed;
+        ReplyChipIcon.Glyph       = GlyphPhoto;
+        ReplyChipIcon.Visibility  = Visibility.Visible;
+    }
+
     /// <summary>
-    /// Loads an image into the inline tile.  DecodePixelWidth caps the in-memory
+    /// Loads an image into the inline tile.  ImageDecodeLimit caps the in-memory
     /// pixel size so a 4K JPEG doesn't allocate ~30 MB just to render at 280 px.
-    /// Errors are caught silently — the tile collapses and we fall back to the
-    /// generic file caption.
+    /// A picture that cannot be shown becomes an ordinary file bubble.
     ///
     /// IgnoreImageCache is not optional here.  XAML caches decoded bitmaps by
     /// URI for the life of the process, and a chat bubble is only a pointer to
@@ -294,33 +337,49 @@ public sealed partial class MessageBubbleControl : UserControl
     /// the version decoded first, while the peer receives the new bytes.  That
     /// made the sent bubble disagree with what was actually transmitted.
     /// </summary>
-    private void ShowImageInline(string path)
+    private async void ShowImageInline(string path)
     {
+        var load = _imageLoad;
+        ImageTile.Visibility = Visibility.Visible;
         try
         {
+            var size = await ImageDecodeLimit.ReadSizeAsync(path);
+            if (load != _imageLoad) return;
+            if (ImageDecodeLimit.For(size, ImageDecodeLimit.BubblePixels) is not { } decode)
+            {
+                LanLogger.Warn("MessageBubble", $"not decoding {path}: it claims too many pixels");
+                ShowAsPlainFile();
+                return;
+            }
             var bmp = new BitmapImage
             {
-                // Cap the decoded pixel width for chat-list rendering. Setting
-                // only DecodePixelWidth preserves aspect ratio.
-                DecodePixelWidth = 560,
-                DecodePixelType  = DecodePixelType.Logical,
+                // Cap the decoded size for chat-list rendering. Setting only one
+                // side preserves aspect ratio.
+                DecodePixelWidth  = decode.Width,
+                DecodePixelHeight = decode.Height,
+                DecodePixelType   = DecodePixelType.Logical,
                 // Must be assigned before UriSource: setting UriSource starts
                 // the decode, and CreateOptions is read at that moment.
-                CreateOptions    = BitmapCreateOptions.IgnoreImageCache,
+                CreateOptions     = BitmapCreateOptions.IgnoreImageCache,
             };
             bmp.UriSource = new Uri(path);
             ImagePreview.Source = bmp;
-            ImageTile.Visibility = Visibility.Visible;
         }
         catch (Exception ex)
         {
             LanLogger.Warn("MessageBubble", $"inline image load failed for {path}: {ex.Message}");
-            // Fall back to a regular file bubble so the user can still open it.
-            ImageTile.Visibility = Visibility.Collapsed;
-            MessageText.Text = $"📎 {Row?.Text ?? ""}";
-            MessageText.Visibility = Visibility.Visible;
-            FileActions.Visibility = Visibility.Visible;
+            if (load == _imageLoad) ShowAsPlainFile();
         }
+    }
+
+    /// What a picture falls back to, so the user can still open the file.
+    private void ShowAsPlainFile()
+    {
+        ImagePreview.Source    = null;
+        ImageTile.Visibility   = Visibility.Collapsed;
+        MessageText.Text       = $"📎 {Row?.Text ?? ""}";
+        MessageText.Visibility = Visibility.Visible;
+        FileActions.Visibility = Visibility.Visible;
     }
 
     private void UpdateStatusGlyph()

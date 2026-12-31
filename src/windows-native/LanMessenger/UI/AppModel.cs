@@ -104,7 +104,21 @@ public sealed partial class AppModel : ObservableObject
     // background behind another app.
     public bool IsWindowFocused { get; set; } = true;
 
-    private bool ShouldShowNotification => !(IsWindowVisible && IsWindowFocused);
+    private bool ShouldShowNotification => !ReadingState.IsInFront(IsWindowVisible, IsWindowFocused);
+
+    // True while the content pane shows the chat rather than the archive list or
+    // the empty state. Set by MainWindow.
+    public bool IsChatShown { get; set; }
+
+    /// Marks the conversation on screen read, if the user could be reading it.
+    /// Called whenever one of those things may have become true: a message
+    /// arrived, a conversation was opened, the window came to the front.
+    public void MarkShownConversationRead()
+    {
+        if (SelectedConversationId is { } shown
+            && ReadingState.IsReading(shown, SelectedConversationId, IsChatShown, IsWindowVisible, IsWindowFocused))
+            MarkConversationRead(shown);
+    }
 
     // Fires when a single message's status changes (Sent / Delivered / Read).
     // ChatPage listens to update one row in place — far cheaper than firing
@@ -1007,13 +1021,14 @@ public sealed partial class AppModel : ObservableObject
     /// belong to somebody else by now. That used to be the rule's opposite — the
     /// key was looked up from the thread's address, so a thread whose address had
     /// been handed to another device could encrypt to that device's key.
+    /// False when the message was not taken, so the caller keeps the text.
     /// </summary>
-    public void SendMessage(string text, string peer, MessageEntry? replyTo = null)
+    public bool SendMessage(string text, string peer, MessageEntry? replyTo = null)
     {
         if (!PeerId.IsKey(peer))
         {
             LanLogger.Warn("Send", $"conversation {peer} has no identity key — not sending");
-            return;
+            return false;
         }
         var address = LiveAddress(peer);
         // Relay is ONLY used when the peer is confirmed offline. If the peer is
@@ -1023,6 +1038,7 @@ public sealed partial class AppModel : ObservableObject
         var relayIdHash = peerIsOnline ? null : RelayIdHashForPeerKey(peer);
         LanLogger.Info("Send", $"routing for peer={peer[..8]} online={peerIsOnline} relay={relayIdHash is not null}");
         MessagingService.Shared.SendText(text, address, peer, relayIdHash, replyTo);
+        return true;
     }
 
     public void SendTyping(bool active, string peer)
@@ -1376,7 +1392,6 @@ public sealed partial class AppModel : ObservableObject
         var msgs = new Dictionary<string, List<MessageEntry>>(Messages);
         msgs.Remove(peer);
         Messages = msgs;
-        Drafts.Remove(peer);
         HistoryStore.Shared.Delete(peer);
         HistoryStore.Shared.Save();
         if (!ConfigStore.Shared.Config.HiddenConversations.Contains(peer))
@@ -1384,6 +1399,9 @@ public sealed partial class AppModel : ObservableObject
         ConfigStore.Shared.Config.ArchivedConversations.RemoveAll(x => x == peer);
         ConfigStore.Shared.Save();
         if (SelectedConversationId == peer) SelectedConversationId = null;
+        // After the selection, because the chat page saves what is in the
+        // composer as a draft when it leaves a conversation.
+        Drafts.Remove(peer);
         RefreshConversations();
     }
 

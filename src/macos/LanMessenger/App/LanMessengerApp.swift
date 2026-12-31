@@ -18,6 +18,7 @@ final class LanMessengerAppDelegate: NSObject, NSApplicationDelegate {
         CrashReporter.install()
         CrashReporter.reportPreviousRunIfCrashed()
         NetLogger.ui(event: "app_launch")
+        NotificationService.shared.startListening()
 
         let hideFromDock = ConfigStore.shared.config.hideFromDock
         NSApp.setActivationPolicy(DockPolicyGuard.desiredPolicy(hideFromDock: hideFromDock))
@@ -74,6 +75,12 @@ enum WindowController {
     /// window and any media-preview panel.
     private static func isMainWindow(_ w: NSWindow) -> Bool {
         w.canBecomeMain && !(w is NSPanel)
+    }
+
+    /// Not merely open: some part of it can be seen. A minimised window, one on
+    /// another Space and one entirely behind others all say no.
+    static var isMainWindowOnScreen: Bool {
+        NSApp.windows.contains { isMainWindow($0) && $0.isVisible && $0.occlusionState.contains(.visible) }
     }
 
     static func showMainWindow() {

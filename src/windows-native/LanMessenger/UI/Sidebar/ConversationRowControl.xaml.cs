@@ -143,6 +143,9 @@ public sealed partial class ConversationRowControl : UserControl
     private async void Delete_Click(object sender, RoutedEventArgs e)
     {
         if (Row is null || Model is null) return;
+        // The list reuses this control, so by the time the user answers, Row may
+        // be another conversation: the one asked about is noted first.
+        var conversationId = Row.ConversationId;
         var dialog = new ContentDialog
         {
             Title = "Delete conversation?",
@@ -155,6 +158,6 @@ public sealed partial class ConversationRowControl : UserControl
         GlassDialog.Apply(dialog, destructive: true);
         var result = await dialog.ShowAsync();
         if (result == ContentDialogResult.Primary)
-            Model.DeleteConversation(Row.ConversationId);
+            Model.DeleteConversation(conversationId);
     }
 }

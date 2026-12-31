@@ -41,10 +41,15 @@ targets:
           - "**/*.plist"
           - "**/*.entitlements"
 
+    dependencies:
+      # The video preview. Asking is not enough to keep it linked; see
+      # MoviePlayerView in UI/Chat/MediaBubbleView.swift.
+      - sdk: AVKit.framework
+
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.dave.lanmessenger
-        MARKETING_VERSION: "2.2.3"
+        MARKETING_VERSION: "2.2.4"
         CURRENT_PROJECT_VERSION: "1"
         INFOPLIST_FILE: LanMessenger/Info.plist
         CODE_SIGN_ENTITLEMENTS: LanMessenger/LanMessenger.entitlements

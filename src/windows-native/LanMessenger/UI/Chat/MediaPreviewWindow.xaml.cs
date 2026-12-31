@@ -29,6 +29,7 @@ public sealed partial class MediaPreviewWindow : Window
     private readonly MediaKind _kind;
     private BitmapImage?       _bitmapImage;
     private bool               _sizedOnce;
+    private bool               _closed;
 
     public MediaPreviewWindow(string path, MediaKind kind, string filename)
     {
@@ -67,15 +68,7 @@ public sealed partial class MediaPreviewWindow : Window
         {
             if (kind == MediaKind.Image)
             {
-                var uri = new Uri(path);
-                // IgnoreImageCache before UriSource — otherwise the preview shows
-                // whatever XAML decoded for this path earlier in the session, not
-                // what is on disk now (see MessageBubbleControl.ShowImageInline).
-                _bitmapImage              = new BitmapImage { CreateOptions = BitmapCreateOptions.IgnoreImageCache };
-                _bitmapImage.ImageOpened += OnBitmapImageOpened;
-                _bitmapImage.UriSource    = uri;
-                PreviewImage.Source       = _bitmapImage;
-                PreviewImage.Visibility   = Visibility.Visible;
+                LoadImage(path);
             }
             else if (kind == MediaKind.Video)
             {
@@ -95,6 +88,39 @@ public sealed partial class MediaPreviewWindow : Window
 
         Activated += OnFirstActivated;
         Closed    += OnWindowClosed;
+    }
+
+    private async void LoadImage(string path)
+    {
+        try
+        {
+            var size = await ImageDecodeLimit.ReadSizeAsync(path);
+            if (_closed) return;
+            if (ImageDecodeLimit.ForPreview(size) is not { } decode)
+            {
+                ShowError("This picture is too large to preview.");
+                return;
+            }
+            // IgnoreImageCache before UriSource — otherwise the preview shows
+            // whatever XAML decoded for this path earlier in the session, not
+            // what is on disk now (see MessageBubbleControl.ShowImageInline).
+            _bitmapImage = new BitmapImage
+            {
+                DecodePixelWidth  = decode.Width,
+                DecodePixelHeight = decode.Height,
+                CreateOptions     = BitmapCreateOptions.IgnoreImageCache,
+            };
+            _bitmapImage.ImageOpened += OnBitmapImageOpened;
+            _bitmapImage.ImageFailed += OnBitmapImageFailed;
+            _bitmapImage.UriSource    = new Uri(path);
+            PreviewImage.Source       = _bitmapImage;
+            PreviewImage.Visibility   = Visibility.Visible;
+        }
+        catch (Exception ex)
+        {
+            LanLogger.Error("MediaPreview", $"failed to load preview for {path}", ex);
+            if (!_closed) ShowError("Could not load preview.");
+        }
     }
 
     // ── First-activation sizing ──────────────────────────────────────────────
@@ -132,6 +158,12 @@ public sealed partial class MediaPreviewWindow : Window
         double scale = Content?.XamlRoot?.RasterizationScale ?? 1.0;
         var work = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
         ApplySizeForImage(bmp.PixelWidth, bmp.PixelHeight, work, scale);
+    }
+
+    private void OnBitmapImageFailed(object sender, ExceptionRoutedEventArgs e)
+    {
+        LanLogger.Warn("MediaPreview", $"image decode failed for {_path}: {e.ErrorMessage}");
+        ShowError("Could not load preview.");
     }
 
     private void ApplySizeForImage(int pixW, int pixH,
@@ -194,11 +226,13 @@ public sealed partial class MediaPreviewWindow : Window
 
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
+        _closed = true;
         try
         {
             if (_bitmapImage is not null)
             {
                 _bitmapImage.ImageOpened -= OnBitmapImageOpened;
+                _bitmapImage.ImageFailed -= OnBitmapImageFailed;
                 _bitmapImage              = null;
             }
             if (PreviewPlayer.MediaPlayer is not null)

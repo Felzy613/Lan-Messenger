@@ -428,6 +428,16 @@ Read flow:
    messages.
 2. It marks `read_receipt_sent` in memory and history.
 
+It runs only while the user could be reading the conversation: selected, on
+screen, and in the window they are working in. A message that arrives while the
+window is behind another app stays unread, raises a notification, and is marked
+when the window comes back to the front. `ReadingState` holds that rule, and it
+also decides whether to notify, so a message is never announced and reported
+read at once. On macOS the receipts themselves are gated in `ChatView`, by
+`controlActiveState`, to the same effect. One difference remains: while the
+window is in front, macOS still notifies about other conversations and Windows
+stays quiet.
+
 Delete flow:
 
 1. "Delete for me" (any message, either direction) is local-only: the entry is
@@ -729,6 +739,11 @@ preference on app-activation and window-key notifications plus a 3 s safety-net
 tick, and is the single owner of the policy: the Settings toggle
 (`AppModel.applyDockPolicy`) and `WindowController` both go through it.
 
+A notification carries its conversation id in `userInfo`. Clicking it opens that
+thread and brings the window forward. The delegate is installed in
+`applicationWillFinishLaunching`, because a click can be what starts the app, and
+a click that arrives before the model has loaded history is held until it has.
+
 ### Windows UI
 
 Important files:
@@ -762,7 +777,12 @@ separate overlay slot for the notification-area icon.
 
 The composer keeps an in-memory per-conversation draft (`AppModel.Drafts`,
 keyed by conversation id, not persisted) so switching conversations without sending
-restores the typed text; the draft is cleared once the message is sent.
+restores the typed text; the draft is cleared once the message is sent. The
+composer is emptied only when `ChatPage.OnSend` says the text was taken.
+Archiving or deleting the open conversation returns the pane to its empty state.
+
+Pasted, dropped, picked and captured attachments all go to the conversation that
+was open when the user acted, noted before the first `await`.
 
 Screenshot capture (`ChatPage.OnScreenshotRequested`) offers "Select region...",
 "Full Screen", or a specific window via `ScreenshotWindowPickerDialog`.
@@ -773,6 +793,17 @@ that rectangle via `ScreenshotService.CropToRegionAsync`. A click without a
 drag falls back to the full-display capture. This covers the primary display
 only; multi-monitor region selection and per-window hover highlighting are
 follow-ups.
+
+## Received Pictures
+
+A picture's size is whatever its sender wrote in the file's header, and decoding
+costs memory for every pixel claimed, so a 50 KB file could ask for gigabytes.
+Both platforms read the header first, refuse more than 120 megapixels, and
+decode the rest no larger than they need: `BoundedImage` on macOS (ImageIO
+thumbnails), `ImageDecodeLimit` on Windows (`DecodePixelWidth` or
+`DecodePixelHeight`, whichever is the longer side). Previews are limited to 8192
+pixels a side. A refused or broken picture shows as an ordinary file bubble on
+Windows and as the placeholder tile on macOS, and can still be opened from there.
 
 ## Message Editing
 
@@ -788,7 +819,9 @@ the original `text` (AAD = the original `message_id`).
 - The composer doubles as the editor. Picking "Edit" loads the message into the
   composer, swaps the send glyph for a checkmark, and shows the banner strip
   (shared with reply mode, which it is mutually exclusive with). Escape backs
-  out; the in-progress draft that edit mode displaced is restored.
+  out; the in-progress draft that edit mode displaced is restored. `EditDraft`
+  holds it on both platforms, across every way out: saving, cancelling,
+  switching conversation, and going straight from one edit to another.
 - Edited bubbles render an "edited" marker next to the timestamp. `timestamp`
   keeps the original send time, so the message stays where it was in the thread.
 - The LAN write is best-effort — one TCP write, no retry. When it fails, the

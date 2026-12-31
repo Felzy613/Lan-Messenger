@@ -1055,8 +1055,11 @@ TCP listener -> PacketValidator -> MessagingService
 
 ### Read Receipts
 
-When a conversation is visible/opened, the client sends `read_receipt` for every
-incoming entry whose `read_receipt_sent` flag is false, then persists the flag.
+When the user could be reading a conversation, the client sends `read_receipt`
+for every incoming entry whose `read_receipt_sent` flag is false, then persists
+the flag. That means the conversation is on screen in a window that is in front:
+one left open behind another app, minimised or in the tray is not being read, and
+its messages are marked when the window comes back to the front.
 
 ### File Send
 
