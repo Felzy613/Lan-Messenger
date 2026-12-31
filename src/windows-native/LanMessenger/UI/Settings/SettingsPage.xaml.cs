@@ -65,6 +65,7 @@ public sealed partial class SettingsPage : Page
         RelayEnabledToggle.IsOn = cfg.RelayEnabled;
         RelayUrlBox.Text = cfg.RelayWorkerUrl;
         RelayUrlBox.IsEnabled = cfg.RelayEnabled;
+        ShowRelayUrlProblem();
         VersionText.Text   = $"You have version {UpdateService.Shared.CurrentVersion}.";
         ShowStatus(UpdateStatusText, "");
         RefreshUpdateUI();
@@ -286,16 +287,22 @@ public sealed partial class SettingsPage : Page
         ConfigStore.Shared.Config.RelayEnabled = RelayEnabledToggle.IsOn;
         ConfigStore.Shared.Save();
         RelayUrlBox.IsEnabled = RelayEnabledToggle.IsOn;
+        ShowRelayUrlProblem();
     }
+
+    // As it is typed, because leaving the field may be what closes the sheet.
+    private void RelayUrlBox_TextChanged(object sender, TextChangedEventArgs e) => ShowRelayUrlProblem();
+
+    private void ShowRelayUrlProblem() =>
+        ShowStatus(RelayUrlProblem, RelayEnabledToggle.IsOn && RelayEndpoint.Problem(RelayUrlBox.Text) is { } problem
+            ? $"Not saved. {problem}" : "");
 
     private void RelayUrlBox_LostFocus(object sender, RoutedEventArgs e)
     {
-        var url = RelayUrlBox.Text.Trim();
-        if (!string.IsNullOrEmpty(url))
-        {
-            ConfigStore.Shared.Config.RelayWorkerUrl = url;
-            ConfigStore.Shared.Save();
-        }
+        // An empty field is saved too: that is how the relay is taken away.
+        if (RelayEndpoint.Problem(RelayUrlBox.Text) is not null) return;
+        ConfigStore.Shared.Config.RelayWorkerUrl = RelayUrlBox.Text.Trim();
+        ConfigStore.Shared.Save();
     }
 
     private void OpenLogsFolder_Click(object sender, RoutedEventArgs e)

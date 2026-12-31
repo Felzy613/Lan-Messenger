@@ -48,6 +48,14 @@ struct PendingMessageConfig: Codable {
     // entries still `false` get their store attempt retried on the relay poll
     // timer until this flips true or the entry is removed (delivered directly).
     var relayStored: Bool
+    // Which upload that was, and when: a relay copy lasts 72 hours, and only on
+    // the relay it was sent to.
+    var relayCopy: RelayCopy?
+    // The quote, when this is a reply. Without it a reply that had to wait
+    // arrived as an ordinary message.
+    var replyToMessageId: String?
+    var replyToPreview: String?
+    var replyToSender: String?
 
     enum CodingKeys: String, CodingKey {
         case messageId = "message_id"
@@ -55,6 +63,10 @@ struct PendingMessageConfig: Codable {
         case peerUsername = "peer_username"
         case text, timestamp
         case relayStored = "relay_stored"
+        case relayCopy = "relay_copy"
+        case replyToMessageId = "reply_to_message_id"
+        case replyToPreview = "reply_to_preview"
+        case replyToSender = "reply_to_sender"
     }
 
     init(messageId: String, peerPublicKeyB64: String, peerUsername: String, text: String, timestamp: Double, relayStored: Bool = false) {
@@ -74,6 +86,43 @@ struct PendingMessageConfig: Codable {
         text = try c.decode(String.self, forKey: .text)
         timestamp = try c.decode(Double.self, forKey: .timestamp)
         relayStored = try c.decodeIfPresent(Bool.self, forKey: .relayStored) ?? false
+        relayCopy = try? c.decodeIfPresent(RelayCopy.self, forKey: .relayCopy)
+        replyToMessageId = try? c.decodeIfPresent(String.self, forKey: .replyToMessageId)
+        replyToPreview = try? c.decodeIfPresent(String.self, forKey: .replyToPreview)
+        replyToSender = try? c.decodeIfPresent(String.self, forKey: .replyToSender)
+    }
+}
+
+/// The last upload of a queued message or change to the cloud relay.
+struct RelayCopy: Codable, Equatable {
+    var at: Double
+    var url: String
+    /// The Worker said it remembers collected messages, so an expired copy may
+    /// be posted again without bringing back one the recipient has deleted.
+    var tracked: Bool
+}
+
+/// An edit or a "delete for everyone" the peer has not been given yet. Kept
+/// until a LAN write succeeds, like a queued message: both used to be tried
+/// once and forgotten, leaving the peer with text its sender had withdrawn.
+struct PendingControlConfig: Codable {
+    /// The id its relay record is stored under. Fixed, so a retry replaces
+    /// nothing and duplicates nothing.
+    var recordId: String
+    var peerPublicKeyB64: String
+    var op: String              // RelayControlOp
+    var target: String          // message_id of the message it changes
+    var text: String?
+    var at: Double
+    var relayStored: Bool = false
+    var relayCopy: RelayCopy?
+
+    enum CodingKeys: String, CodingKey {
+        case recordId = "record_id"
+        case peerPublicKeyB64 = "peer_public_key_b64"
+        case op, target, text, at
+        case relayStored = "relay_stored"
+        case relayCopy = "relay_copy"
     }
 }
 
@@ -98,6 +147,7 @@ struct AppConfig: Codable {
     var hiddenConversations: [String] = []
     var archivedConversations: [String] = []
     var pendingMessages: [PendingMessageConfig] = []
+    var pendingControls: [PendingControlConfig] = []
     var pendingFiles: [PendingFileConfig] = []
     var updateServerURL: String = ""
     var inboxDir: String = ""
@@ -132,6 +182,7 @@ struct AppConfig: Codable {
         case hiddenConversations = "hidden_conversations"
         case archivedConversations = "archived_conversations"
         case pendingMessages = "pending_messages"
+        case pendingControls = "pending_controls"
         case pendingFiles = "pending_files"
         case updateServerURL = "update_server_url"
         case inboxDir = "inbox_dir"
@@ -154,6 +205,7 @@ struct AppConfig: Codable {
         hiddenConversations = (try c.decodeIfPresent([String].self, forKey: .hiddenConversations)) ?? []
         archivedConversations = (try c.decodeIfPresent([String].self, forKey: .archivedConversations)) ?? []
         pendingMessages = (try c.decodeIfPresent([PendingMessageConfig].self, forKey: .pendingMessages)) ?? []
+        pendingControls = (try? c.decodeIfPresent([PendingControlConfig].self, forKey: .pendingControls)) ?? []
         pendingFiles = (try c.decodeIfPresent([PendingFileConfig].self, forKey: .pendingFiles)) ?? []
         updateServerURL = (try c.decodeIfPresent(String.self, forKey: .updateServerURL)) ?? ""
         inboxDir = (try c.decodeIfPresent(String.self, forKey: .inboxDir)) ?? ""

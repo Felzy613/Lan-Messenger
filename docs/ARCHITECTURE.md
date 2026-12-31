@@ -394,39 +394,43 @@ cloud relay dispatch.
 
 Send flow:
 
-1. Create `message_id`.
+1. Create `message_id` and save the message to `pending_messages`. Before the
+   first attempt, so quitting while it says "Sending" cannot lose it.
 2. Append outgoing history entry with `Sending`.
-3. Encrypt text with `message_id` AAD.
-4. Build `text` packet with optional reply metadata.
-5. Send a one-shot TCP frame. On Windows the one-shot send makes two
-   attempts (a short pause between them) before it is considered failed —
-   a single lost SYN no longer strands the message.
-6. Mark `Sent` or queue pending and mark `Queued`.
-7. If the peer's `relay_id_hash` is known and the send failed, **also POST the
-   ciphertext to the cloud relay Worker** so delivery can proceed even if this
-   device goes offline before the peer reconnects.
+3. `deliverPending(peer)` works off that peer's queue over one connection at a
+   time: messages oldest first, then edits and deletes (`pending_controls`),
+   then read receipts owed. `route(key)` supplies the live address at each
+   attempt; a remembered address is never dialled.
+4. The packet is encrypted once the connection is open, so an edit or delete made
+   while connecting is honoured. On Windows the write makes two attempts (a short
+   pause between them) before it is considered failed.
+5. Success: `Sent`, and removed from the queue. Failure: everything of theirs that
+   says `Sending` becomes `Queued` (attachments excepted: those belong to
+   `FileTransferService`), and the peer is left alone for 10 s.
+6. `pumpRelay()` uploads what is waiting for peers who are away, one at a time.
+   The message stays queued until a receipt or a LAN write.
 
-Queued messages are retried on every discovery heartbeat from the peer, not
-only on the offline→online transition, so a transient TCP failure against an
-online peer self-heals within a beacon interval. Both platforms guard this
-with a per-message in-flight set and a retry backoff (~10 s) so heartbeat-
-driven retries can't produce duplicate concurrent sends or connect-timeout
-pileups.
+The queue is worked off when something is added, on every beacon, and whenever a
+packet proves where the peer is, so it also drains when the peer's beacons do not
+reach us. If nothing at all arrives from a peer, its queue waits: dialling an
+address remembered from earlier could reach somebody else's device.
 
 Receive flow:
 
-1. If `message_id` already exists in history, treat as a duplicate from a
-   sender retry: re-send `sent_receipt` and stop.
-2. Decrypt with `message_id` AAD.
+1. Decrypt with `message_id` AAD.
+2. If `message_id` already exists in history, or in `DeliveredLedger` (ids of
+   messages that have since left history), treat as a duplicate from a sender
+   retry: re-send `sent_receipt` and stop.
 3. Append incoming history entry.
 4. Clear typing state.
 5. Send `sent_receipt`.
 
 Read flow:
 
-1. `AppModel.markConversationRead` sends `read_receipt` for incoming unread
-   messages.
-2. It marks `read_receipt_sent` in memory and history.
+1. `AppModel.markConversationRead` marks `read_receipt_sent` in memory and
+   history.
+2. It hands the ids to `sendReadReceipts`, which records them as owed and sends
+   them through the peer's queue, now or when the sender is next on the LAN.
 
 Delete flow:
 
@@ -435,8 +439,8 @@ Delete flow:
 2. "Delete for everyone" applies only to the sender's own outgoing messages
    with a `message_id`. The local history entry is marked `deleted` (text and
    reply-preview fields cleared) and a `delete_message` packet — same shape as
-   `sent_receipt`/`read_receipt`, unencrypted — is sent to the peer over a
-   one-shot TCP connection.
+   `sent_receipt`/`read_receipt`, unencrypted — is queued for the peer. A copy of
+   the message still waiting to be sent is dropped.
 3. On receipt, the peer marks its matching history entry `deleted` the same
    way and the UI renders a "This message was deleted" placeholder. The
    conversation list preview shows the same placeholder text when the last
@@ -457,10 +461,9 @@ this gap.
 1. Each device derives `relay_id = SHA256(private_key || "relay-v1")` at startup.
 2. `relay_id_hash = SHA256(relay_id)` is published in every discovery packet so
    peers know where to address cloud-relay messages.
-3. When a message send fails, `RelayClient.store()` POSTs the ciphertext to the
-   Worker under the recipient's `relay_id_hash`. A `Send/TCP failed … falling
-   back to relay` log line is emitted to make the fallback visible in
-   `client.log`.
+3. `MessagingService.pumpRelay()` POSTs what is waiting for a peer who is away to
+   the Worker under the recipient's `relay_id_hash`, with a back-off per message.
+   Every store and its outcome is logged under `Relay` in `client.log`.
 4. `RelayClient.fetchPending()` retrieves any waiting ciphertext blobs from the
    Worker (authenticated by presenting `relay_id` and letting the Worker verify
    `SHA256(relay_id) == relay_id_hash`). Polls run on three triggers:
@@ -468,15 +471,22 @@ this gap.
    - every 30 s on a foreground timer;
    - whenever the LAN transitions from unavailable to available.
    Each fetch logs `Relay fetch start reason=<startup|poll|network-up>` and the
-   outcome (count of pending messages or empty).
-5. Retrieved messages are decrypted in `MessagingService.handleRelayMessage()` and
-   removed from the Worker via `RelayClient.delete()`.
+   outcome (count of pending messages or empty). Records are decoded one by one;
+   bad ones are deleted from the mailbox.
+5. Retrieved messages are decrypted in `MessagingService.handleRelayMessage()` and,
+   once history is on disk, removed from the Worker via `RelayClient.delete()`.
+6. A copy nobody confirmed within 72 hours is no longer shown as "via relay" and
+   may be posted again. See PROTOCOL.md → Cloud Relay Fallback.
+
+**Worker storage:** one KV key per record (`rec:{mailbox}:{message_id}:{digest}`),
+so simultaneous stores cannot overwrite each other; `bell:` and `seen:` let an
+idle poll skip the list operation; `done:` remembers collected ids for 30 days.
 
 **Privacy:** The Worker stores only ciphertext already encrypted to the
 recipient's X25519 key. Cloudflare cannot read message content. Metadata
 (ciphertext size, hashed mailbox address, timing) is visible to Cloudflare.
 
-**Graceful degradation:** If `relayWorkerURL` is empty in config, or any HTTP
+**Graceful degradation:** If `relayWorkerURL` is empty or not `https://`, or any HTTP
 call times out (6-second connect / 10-second total), the relay path is silently
 skipped and the app behaves identically to before this feature was added.
 
@@ -791,22 +801,21 @@ the original `text` (AAD = the original `message_id`).
   out; the in-progress draft that edit mode displaced is restored.
 - Edited bubbles render an "edited" marker next to the timestamp. `timestamp`
   keeps the original send time, so the message stays where it was in the thread.
-- The LAN write is best-effort — one TCP write, no retry. When it fails, the
-  edit (or delete) is carried through the cloud relay as a **control record**:
-  an ordinary relay record whose plaintext is a control envelope rather than a
-  chat body, stored under its own fresh `message_id`. The peer applies it on
-  their next poll. The Worker is unchanged and still sees only ciphertext — it
-  cannot tell a control record from a message, and never learns which message
-  was edited. See PROTOCOL.md → Relay Control Records.
-- The fresh id matters: the Worker dedups `/store` by `message_id` and answers a
-  repeat with `{ok:true,duplicate:true}`, so re-posting an edited body under the
-  original's id is silently discarded while reporting success. That is also why
-  an edit does *not* clear the queued message's `relay_stored` flag — doing so
-  looks like it re-uploads the new text and does not.
+- The change is saved in `pending_controls` until a LAN write succeeds, so it
+  survives restarts. While the peer is away it is also carried through the cloud
+  relay as a **control record**: an ordinary relay record whose plaintext is a
+  control envelope rather than a chat body, stored under its own fresh
+  `message_id`. The peer applies it on their next poll. The Worker still sees only
+  ciphertext — it cannot tell a control record from a message, and never learns
+  which message was edited. See PROTOCOL.md → Relay Control Records.
+- The fresh id matters: a repeated `message_id` never replaces what the Worker
+  stores, so re-posting an edited body under the original's id changes nothing
+  while reporting success. That is also why an edit does *not* clear the queued
+  message's `relay_stored` flag.
+- A receiver keeps the newer of two edits, by `edited_at`.
 - If the original is still in the sender's pending queue, its text is rewritten
   in place as well, so a later direct delivery carries the edited version.
-- With no `relay_id_hash` for the peer and a failed TCP write, the change stays
-  local and the peer keeps the original text.
+- With no `relay_id_hash` for the peer, the change waits for the LAN.
 
 ## Attachment Entry Points
 

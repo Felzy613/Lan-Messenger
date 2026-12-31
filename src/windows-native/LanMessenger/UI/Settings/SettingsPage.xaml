@@ -256,6 +256,10 @@
                                     <ColumnDefinition Width="96" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
                                 <TextBlock Text="Worker URL"
                                            VerticalAlignment="Center"
                                            Style="{StaticResource SettingsLabelStyle}" />
@@ -265,7 +269,15 @@
                                          Style="{StaticResource GlassTextFieldStyle}"
                                          PlaceholderText="https://your-worker.workers.dev"
                                          AutomationProperties.Name="Worker URL"
+                                         TextChanged="RelayUrlBox_TextChanged"
                                          LostFocus="RelayUrlBox_LostFocus" />
+                                <TextBlock x:Name="RelayUrlProblem"
+                                           Grid.Row="1"
+                                           Grid.Column="1"
+                                           Visibility="Collapsed"
+                                           AutomationProperties.LiveSetting="Polite"
+                                           Foreground="{ThemeResource TokenDangerInkBrush}"
+                                           Style="{StaticResource SettingsHintStyle}" />
                             </Grid>
                         </StackPanel>
                     </ContentControl>

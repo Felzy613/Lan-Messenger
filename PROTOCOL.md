@@ -295,6 +295,14 @@ do not append it again, but do re-send `sent_receipt` — a re-send implies the
 sender never saw the first acknowledgement. Both native clients implement this;
 a future client without duplicate suppression may show a retried message twice.
 
+History alone is not enough to recognise a duplicate, because a message can leave
+it: deleted here, its conversation deleted, or pushed out by the 200-entry cap.
+Both clients note the id of an incoming message as it leaves, in
+`delivered.json` beside the history file (`{"<peer key>": {"ids": [...], "at":
+<unix seconds>}}`, 1,000 ids per peer, 500 peers), and treat an id found there as
+a duplicate too. The id of a `delete_message` that names an unknown message is
+noted the same way, so a delete that overtakes its message still wins.
+
 ### typing
 
 Unencrypted typing indicator.
@@ -314,6 +322,10 @@ Unencrypted typing indicator.
 | `active` | boolean | yes | `true` when typing, `false` when stopped |
 
 Clients throttle repeated `active=true` sends to avoid flooding.
+
+A sender repeats `active: true` at least every 6 seconds while the user types.
+`active: false` can be lost like any packet, so a receiver ends the indicator by
+itself 10 seconds after the last `active: true`.
 
 ### sent_receipt
 
@@ -366,8 +378,8 @@ the same gate `edit_message` uses, and for the same reason: the peer knows the
 our own outgoing messages must be refused rather than allowed to blank what we
 said.
 
-Like `edit_message`, the LAN write is best-effort and falls back to a relay
-control record when it fails.
+Like an edit, a delete is kept in `pending_controls` until a LAN write succeeds,
+and is carried by a relay control record while the peer is away.
 "Delete for me" (removing a message only from the local copy of a
 conversation) is a local-only operation and never sends a packet.
 
@@ -401,21 +413,21 @@ peer**. This is a security rule, not a tidiness one: the peer already knows the
 our own outgoing messages must be rejected rather than allowed to rewrite what
 we said. Attachments (`text` values with the `__FILE__:` prefix) and messages
 already marked `deleted` are never editable. An `edit_message` for an unknown
-`message_id` is dropped.
+`message_id` is dropped. Edits can arrive out of order (one waits in the relay
+mailbox while a later one is written over the LAN), so an edit applies only if
+its `timestamp` is finite and later than the entry's `edited_at`. A sender makes
+each edit's timestamp later than the previous one even if its clock was set back.
 
 On success the entry's `text` is replaced and `edited` / `edited_at` are set.
 Reply metadata on the original is left as-is — an edit changes the body, not
 what the message was replying to.
 
-`edit_message` itself is best-effort: one TCP write, no queue or retry. When
-that write fails the edit is carried through the cloud relay instead, as a
-control record (see Relay Control Records), so a peer who was offline applies it
-on their next poll. An original still sitting in the sender's pending-message
-queue is additionally rewritten in place, so when it finally delivers, the peer
-receives the edited text as the message's first and only version.
-
-If the peer has no `relay_id_hash` and the TCP write fails, the edit stays
-local — the peer keeps the original text.
+An edit is saved in `pending_controls` before it is sent and stays there until a
+LAN write succeeds, across restarts. While the peer is away it is also carried
+through the cloud relay as a control record (see Relay Control Records). Only the
+last change to a message is kept: a newer edit replaces a waiting one, and a
+delete replaces them all. An original still in the sender's pending-message queue
+is rewritten in place as well, so the superseded text is not what gets delivered.
 
 Clients that do not implement `edit_message` reject it as an unknown type and
 keep showing the original text, which stays consistent with what was sent.
@@ -728,7 +740,8 @@ Inner plaintext JSON:
       "reply_to_sender": null,
       "deleted": false,
       "edited": false,
-      "edited_at": null
+      "edited_at": null,
+      "read_receipt_owed": false
     }
   ]
 }
@@ -759,6 +772,10 @@ Rules:
   message keeps its position in the thread. When `edited` is `true` the UI
   appends an "(edited)" marker; only the latest text is retained — history
   keeps no revision list.
+- `read_receipt_owed` is optional and defaults to `false`. It is set on an
+  incoming message that was read here while its sender could not be told, and
+  cleared when the `read_receipt` is written. `read_receipt_sent` keeps its
+  meaning of "read here".
 
 ### Conversation Identity
 
@@ -841,7 +858,8 @@ Fields used by one or both platforms:
 | `contacts` | array | Saved contacts by public key |
 | `hidden_conversations` | array of strings | Peer IPs hidden after delete |
 | `archived_conversations` | array of strings | Peer IPs in archive |
-| `pending_messages` | array | Offline text queue |
+| `pending_messages` | array | Every text not yet confirmed sent |
+| `pending_controls` | array | Edits and deletes the peer has not been given |
 | `pending_files` | array | Offline file queue |
 | `update_server_url` | string | Legacy/custom update source field |
 | `update_repo` | string | GitHub repo used by native update checks |
@@ -872,7 +890,30 @@ Pending messages:
   "peer_public_key_b64": "base64-public-key",
   "peer_username": "Alice",
   "text": "Message to retry",
-  "timestamp": 1715000000.123
+  "timestamp": 1715000000.123,
+  "relay_stored": true,
+  "relay_copy": {"at": 1715000001.5, "url": "https://relay.example/", "tracked": true},
+  "reply_to_message_id": "optional-32-hex-id",
+  "reply_to_preview": "optional",
+  "reply_to_sender": "optional"
+}
+```
+
+`relay_copy` is the last upload: when, to which relay, and whether that Worker
+remembers collected messages. All fields from `relay_stored` down are optional.
+
+Pending controls:
+
+```json
+{
+  "record_id": "32-hex-id of its relay record",
+  "peer_public_key_b64": "base64-public-key",
+  "op": "edit",
+  "target": "32-hex-id of the message it changes",
+  "text": "New text (edit only)",
+  "at": 1715000123.456,
+  "relay_stored": false,
+  "relay_copy": null
 }
 ```
 
@@ -926,33 +967,57 @@ Do not write a sender-supplied path directly to disk.
 
 ```text
 UI -> AppModel -> MessagingService
+  -> save to pending_messages
   -> append outgoing history status=Sending
-  -> encrypt using message_id AAD
-  -> one-shot TCP frame
-  -> status Sent on write success, Queued on write failure
+  -> one-shot TCP frame, encrypted once the connection is open
+  -> success: status Sent, removed from pending_messages
+  -> failure: status Queued, kept
 ```
 
-If write fails, the message is stored in `pending_messages`. When the peer is
-discovered again, the pending message is re-encrypted and retried.
+The message is saved **before** the first attempt, so quitting while it says
+"Sending" cannot lose it. A frame is built only after its connection is open: a
+message deleted meanwhile is not written, and an edited one goes out as edited.
+
+Each peer has one queue and one connection at a time: messages oldest first, then
+edits and deletes, then read receipts owed. It is worked off when something is
+added, on every beacon, and whenever a packet proves where the peer is. After a
+failure the peer is left alone for 10 seconds. An address is looked up for the
+peer's key at every attempt and never remembered.
+
+A write counts as delivered when the peer closes the connection normally or is
+merely slow (1 second); a reset means it was dropped unread and is a failure.
+
+At launch, a message still saying "Sending" becomes "Queued" if it is pending and
+"Failed" if it is not (clients before this rule did not save it first).
 
 #### Cloud Relay Fallback
 
-If the sender knows the peer's `relay_id_hash` (received in a prior discovery
-packet) the encrypted ciphertext is **also posted** to the cloud relay Worker
-immediately after being placed in the local queue.
+If the sender knows the peer's `relay_id_hash` and the peer is not on the LAN, or
+its last LAN attempt failed, pending messages and controls are also posted to the
+cloud relay Worker, one at a time and in order. A control waits until its message
+has been uploaded.
 
-The store attempt is **retried until confirmed**, not fire-and-forget. Each
-`PendingMessageConfig`/pending-message entry carries a `relay_stored` flag
-(`false` until the Worker responds `{"ok":true}`). A poll timer (the same one
-that drains the inbox, every 30s) retries the store for every pending entry
-that is still `!relayStored`, re-encrypting fresh each attempt (new nonce per
-try, same pattern as the direct-LAN retry). This is what protects against a
-message never arriving at all: a transient network blip, a Worker cold start,
-or a momentarily full inbox on the first attempt no longer strands the
-message — it gets picked back up on the next poll. The UI's "via relay"
-badge is driven by this same confirmation, not by the initial (unconfirmed)
-attempt, so it now appears within the store round-trip instead of only after
-a full history reload.
+"Via relay" means a copy is waiting there **now**. The message stays pending until
+a receipt arrives or a LAN write succeeds:
+
+| Worker's answer | Client |
+|---|---|
+| `{"ok":true}` | Shows "via relay"; does not upload it again while the copy lasts |
+| `… "tracked":true` | The same, and an expired copy may be posted again |
+| `… "collected":true` | The recipient has already taken it: status Sent, no longer pending |
+| 400, 413 | Not taken in this form; next try in a day |
+| 429 | Mailbox full; retried after 30 s, doubling up to 30 min |
+| anything else | Retried after 30 s, doubling up to 5 min |
+
+A copy is gone after 72 hours, or when the relay address changes. "Via relay" is
+then taken back and the message is posted again under the same id, once per
+expired copy and for at most 30 days, but only to a Worker that answered
+`tracked`, or to a different relay. An older Worker cannot say whether the first
+copy was collected, so posting again could bring back a message its reader has
+deleted; there the message simply stays queued for the LAN.
+
+The relay address must be `https://` with a host and no user, query or fragment.
+Clients refuse to save anything else and say so; a path is kept.
 
 When any client starts up, it fetches its own pending messages from the Worker:
 
@@ -966,19 +1031,21 @@ App start -> RelayClient.fetchPending(relay_id)
 
 Relay messages are filed under the sender's identity key — the key they
 decrypted under — and a delivery receipt is sent only if that key is online on
-the LAN right now. Incoming relay messages are deduplicated **globally by
-`message_id`** across the whole local history, not just the sender's
-conversation: the same message may already have arrived over the LAN, and
-history written before conversations were keyed by identity can hold it under
-an address-named bucket. If the client already has the `message_id` anywhere in
-history, it does not reprocess or re-append it; it only issues the mailbox
-`DELETE` cleanup. Re-filing a legacy `relay-{keyPrefix}` bucket under its key
-also dedupes by `message_id` when merging, as defense in depth.
+the LAN right now. A record is decrypted **before** it is compared with anything:
+until then its id and sender are only claims. It is then deduplicated globally by
+`message_id` across the whole local history and `delivered.json`: the same message
+may already have arrived over the LAN, or been deleted since. A duplicate is only
+deleted from the mailbox. Re-filing a legacy `relay-{keyPrefix}` bucket under its
+key also dedupes by `message_id` when merging, as defense in depth.
 
-If a message is delivered directly over the LAN (`deliverPending` succeeds)
-after it was already confirmed-stored on the relay, the client best-effort
-`DELETE`s the relay copy immediately, so it doesn't linger for the recipient
-to fetch as a redundant (though now-deduplicated) delivery.
+Anybody can post to a mailbox, so clients decode `/pending` one record at a time.
+A record that is malformed or does not decrypt is deleted with `reject=1` and
+costs nothing else. A record is deleted only after the history it changed has been
+written to disk, because the mailbox holds the only other copy.
+
+A sender cannot remove a copy it posted: `DELETE` needs the recipient's
+`relay_id`. When a message is delivered over the LAN after it was uploaded, the
+recipient drops the relay copy as a duplicate.
 
 This allows Bob to receive messages from Alice even if Alice's machine was
 off-network at the time Bob came back online.
@@ -994,9 +1061,27 @@ relay_id_hash = SHA256(relay_id)                           [published in discove
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/store` | Store encrypted message for a peer (body: `relay_id_hash`, `message_id`, `ciphertext_b64`, `nonce_b64`, `sender_username`, `sender_public_key_b64`, `timestamp`, `ttl_s`) |
-| `GET` | `/pending?relay_id=<hex>` | Retrieve pending messages; Worker verifies `SHA256(relay_id)` matches stored hash |
-| `DELETE` | `/message/:id?relay_id=<hex>` | Delete a delivered message; same ownership check |
+| `POST` | `/store` | Store an encrypted message for a peer (body: `relay_id_hash`, `message_id`, `ciphertext_b64`, `nonce_b64`, `sender_username`, `sender_public_key_b64`, `timestamp`, `ttl_s`, and optionally `reply_b64`, `reply_nonce_b64`) |
+| `GET` | `/pending?relay_id=<hex>` | Up to 100 pending messages in the order they were stored; the Worker hashes `relay_id` to find the mailbox |
+| `DELETE` | `/message/:id?relay_id=<hex>[&record=<hex>][&reject=1]` | Delete a message; same ownership check. `record` names one record, `reject=1` says it was not readable. 404 when nothing matches |
+
+`/store` needs no authentication, so the Worker bounds what it accepts. It
+validates every field (400), refuses bodies over 64 KiB (413), and never
+overwrites: a second record under one id is kept beside the first, up to three,
+and `/pending` names each in `record`. One sender key at one address may have 100
+records in a mailbox, one address 300, and a mailbox holds 900 (429 beyond that).
+When a recipient deletes a message as delivered, the Worker remembers its id for
+30 days and answers a later `/store` of it with `collected`. Records are separate
+KV keys, so simultaneous stores cannot overwrite each other; mailboxes written by
+the previous Worker are still drained.
+
+`reply_b64` is the quote of a reply: the JSON `{"reply_to_message_id",
+"reply_to_preview", "reply_to_sender"}` encrypted like the message, with AAD
+`reply:` followed by the `message_id`. A Worker or client that does not know the
+fields ignores them, and the message arrives without its quote.
+
+New clients work with the previous Worker, and previous clients with this one. The
+new answers and parameters are additions that the other side ignores.
 
 Messages expire automatically after 72 hours (KV TTL). The relay cannot read
 message contents — it only stores ciphertext already encrypted to the recipient's
@@ -1005,9 +1090,9 @@ discovery packets gracefully degrade to LAN-only delivery.
 
 #### Relay Control Records (offline edit / delete)
 
-`edit_message` and `delete_message` are LAN-only, one-shot TCP writes. When the
-peer isn't reachable, the same two operations are carried through the relay
-mailbox instead, as a **control record**: an ordinary relay record whose
+`edit_message` and `delete_message` are LAN packets. While the peer isn't
+reachable, the same two operations are also carried through the relay
+mailbox, as a **control record**: an ordinary relay record whose
 decrypted plaintext is a control envelope rather than a chat body.
 
 ```text
@@ -1018,12 +1103,13 @@ __CTRL__:{"op":"delete","target":"<original message_id>","at":1715000123.456}
 Rules:
 
 - The record is stored under **its own fresh `message_id`**, never the target's.
-  The Worker dedups `/store` by `message_id` and answers a repeat with
-  `{"ok":true,"duplicate":true}` — so re-posting under the original's id would
-  be silently discarded while reporting success. A fresh id also means this
-  works whether or not the original is still sitting in the mailbox.
+  A repeated id never replaces what is stored (the previous Worker discards it,
+  this one keeps both), and the recipient drops the second as a duplicate, so
+  re-posting under the original's id would change nothing while reporting
+  success. A fresh id also means this works whether or not the original is still
+  in the mailbox. Retries of one control reuse its id.
 - The envelope is encrypted exactly like a text message, AAD = the record's own
-  fresh id. The Worker is unchanged and still sees only ciphertext: it cannot
+  fresh id. The Worker still sees only ciphertext: it cannot
   tell a control record from a chat message, and never learns which message was
   edited or deleted.
 - `at` is when the edit/delete was made. `target` must be a well-formed
@@ -1048,6 +1134,7 @@ delivering it at all.
 ```text
 TCP listener -> PacketValidator -> MessagingService
   -> decrypt using message_id AAD
+  -> known in history or delivered.json: re-send sent_receipt and stop
   -> append incoming history
   -> notify UI
   -> send sent_receipt
@@ -1057,6 +1144,9 @@ TCP listener -> PacketValidator -> MessagingService
 
 When a conversation is visible/opened, the client sends `read_receipt` for every
 incoming entry whose `read_receipt_sent` flag is false, then persists the flag.
+If the sender is not on the LAN, or the write fails, the entry is marked
+`read_receipt_owed` and the receipt is sent when they are next heard from. The
+200-entry history cap bounds how many can be owed.
 
 ### File Send
 

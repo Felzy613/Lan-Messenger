@@ -15,8 +15,8 @@ namespace LanMessenger.UI;
 public sealed class PeerInfo
 {
     public string   IP           { get; init; } = "";
-    public string   Username     { get; init; } = "";
-    public int      Port         { get; init; }
+    public string   Username     { get; set; } = "";
+    public int      Port         { get; set; }
     public string   PublicKeyB64 { get; init; } = "";
     public DateTime LastSeen     { get; set; }
     // Explicit, authoritative presence. Set by the presence evaluator, by
@@ -36,6 +36,32 @@ public sealed class PeerInfo
     // not advertise it drops remote_invite silently, so the menu item is
     // disabled rather than left to time out.
     public bool SupportsRemoteDesktop => Caps.Contains(ProtocolCapability.RemoteDesktopV1);
+
+    /// <summary>
+    /// Takes over what a beacon from the same address says. A peer that renames
+    /// itself, updates, or changes a setting does so without changing address,
+    /// and only the presence used to be taken: its old name and capabilities
+    /// stayed until its address changed or this app restarted. Returns whether
+    /// anything on screen depends on the change.
+    /// </summary>
+    public bool ApplyHeartbeat(string username, int port, List<string> caps, List<string> knownIPs, DateTime now)
+    {
+        var changed = !IsOnline || Username != username || Port != port || !Caps.SequenceEqual(caps);
+        Username = username;
+        Port     = port;
+        Caps     = caps;
+        KnownIPs = knownIPs;
+        LastSeen = now;
+        Presence = PeerPresence.Online;
+        return changed;
+    }
+
+    /// The same peer, heard from at another of its addresses.
+    public PeerInfo MovedTo(string ip) => new()
+    {
+        IP = ip, Username = Username, Port = Port, PublicKeyB64 = PublicKeyB64,
+        LastSeen = LastSeen, Presence = Presence, KnownIPs = KnownIPs, Caps = Caps,
+    };
 }
 
 // View model for one conversation row in the sidebar.
@@ -117,7 +143,7 @@ public sealed partial class AppModel : ObservableObject
     // ChatPage show the "via relay" badge promptly instead of only after the
     // recipient later retrieves the message (which is what a full history
     // reload previously depended on).
-    public event Action<string>? MessageDeliveryPathUpdated;
+    public event Action<string, bool>? MessageDeliveryPathUpdated;   // messageId, onRelay
 
     public readonly NetworkCoordinator Coordinator = new();
     private DispatcherQueue _dq;
@@ -439,6 +465,7 @@ public sealed partial class AppModel : ObservableObject
 
         NotificationService.Shared.Register();
         MigrateConversationLists();
+        MessagingService.Shared.ResumeOutbox();
         LoadHistory();
         StartPeerTimeoutTimer();
         CheckMigration();
@@ -552,6 +579,8 @@ public sealed partial class AppModel : ObservableObject
             ConfigStore.Shared.Save();
         }
 
+        RememberRelayIdHash(publicKeyB64, relayIdHash);
+
         // Every address the peer has advertised, used as probe targets. The
         // current source IP goes first.
         var knownIPs = advertisedIPs is null ? new List<string>() : new List<string>(advertisedIPs);
@@ -581,12 +610,9 @@ public sealed partial class AppModel : ObservableObject
                 // resets. Check whether the peer was offline before this beacon so
                 // we can refresh the UI on the comeback.
                 var wasOffline = !existing.IsOnline;
-                existing.LastSeen = DateTime.UtcNow;
-                existing.Presence = PeerPresence.Online;
-                existing.KnownIPs = knownIPs;
-                if (wasOffline)
+                if (existing.ApplyHeartbeat(username ?? "", port, caps ?? [], knownIPs, DateTime.UtcNow))
                 {
-                    LanLogger.Info("Net", $"peer {ip} ({publicKeyB64[..8]}) came back online");
+                    if (wasOffline) LanLogger.Info("Net", $"peer {ip} ({publicKeyB64[..8]}) came back online");
                     // Reassign Peers so the chat header refreshes on the comeback.
                     Peers = updated;
                     AdoptRelayPlaceholder(publicKeyB64);
@@ -597,8 +623,7 @@ public sealed partial class AppModel : ObservableObject
                 // transient TCP error while the peer stayed online used to sit
                 // "Queued" until the peer bounced; now the next beacon retries
                 // it. Both calls self-throttle and are no-ops with empty queues.
-                MessagingService.Shared.DeliverPending(ip, publicKeyB64);
-                DeliverPendingFiles(publicKeyB64, ip);
+                DeliverQueued(publicKeyB64);
                 return;
             }
             // IP changed — fall through to replace the entry below.
@@ -611,24 +636,32 @@ public sealed partial class AppModel : ObservableObject
             Caps = caps ?? [],
         };
         Peers = updated;
-        if (!string.IsNullOrEmpty(relayIdHash))
-        {
-            _peerRelayIdHashes[publicKeyB64] = relayIdHash;
-            // Persist relay hash into the contact so it survives app restarts.
-            // Without this, messages to offline peers skip the relay because
-            // _peerRelayIdHashes is only populated from live discovery packets.
-            var c = ConfigStore.Shared.Config.Contacts.FirstOrDefault(x => x.PublicKeyB64 == publicKeyB64);
-            if (c is not null && c.RelayIdHash != relayIdHash)
-            {
-                c.RelayIdHash = relayIdHash;
-                ConfigStore.Shared.Save();
-            }
-        }
-
         AdoptRelayPlaceholder(publicKeyB64);
         RefreshConversations();
-        MessagingService.Shared.DeliverPending(ip, publicKeyB64);
-        DeliverPendingFiles(publicKeyB64, ip);
+        DeliverQueued(publicKeyB64);
+    }
+
+    /// Keeps a peer's relay mailbox for this session and in its contact, so it
+    /// survives app restarts. Without this, messages to offline peers skip the
+    /// relay because _peerRelayIdHashes is only populated from live discovery
+    /// packets. From every beacon: it changes with the peer's key, not with
+    /// its address.
+    private void RememberRelayIdHash(string key, string? relayIdHash)
+    {
+        if (string.IsNullOrEmpty(relayIdHash)) return;
+        _peerRelayIdHashes[key] = relayIdHash;
+        var c = ConfigStore.Shared.Config.Contacts.FirstOrDefault(x => x.PublicKeyB64 == key);
+        if (c is null || c.RelayIdHash == relayIdHash) return;
+        c.RelayIdHash = relayIdHash;
+        ConfigStore.Shared.Save();
+    }
+
+    /// Sends whatever is waiting for a peer that has just been heard from.
+    private void DeliverQueued(string key)
+    {
+        MessagingService.Shared.DeliverPending(key);
+        var address = LiveAddress(key);
+        if (address.Length > 0) DeliverPendingFiles(key, address);
     }
 
     /// <summary>
@@ -664,14 +697,14 @@ public sealed partial class AppModel : ObservableObject
             }
             info.LastSeen = DateTime.UtcNow;
             info.Presence = PeerPresence.Online;
-            if (!wasOffline) return;
-            Peers = updated;
-            RefreshConversations();
-            if (moved)
+            if (wasOffline)
             {
-                MessagingService.Shared.DeliverPending(ip, key);
-                DeliverPendingFiles(key, ip);
+                Peers = updated;
+                RefreshConversations();
             }
+            // Always, not only for a new address: when its beacons do not reach
+            // us, hearing from the peer is the only chance its queue gets.
+            DeliverQueued(key);
             return;
         }
         LanLogger.Peer(event_: "address", peer: ip, publicKey: key,
@@ -685,6 +718,7 @@ public sealed partial class AppModel : ObservableObject
         };
         Peers = updated;
         RefreshConversations();
+        DeliverQueued(key);
     }
 
     /// <summary>
@@ -731,12 +765,17 @@ public sealed partial class AppModel : ObservableObject
         LanLogger.Info("Relay", $"re-filed relay history from {placeholder} to {key[..Math.Min(8, key.Length)]}");
     }
 
-    private void TouchPeer(string? publicKeyB64)
+    /// <paramref name="ip"/> is where the traffic came from or went to, one of
+    /// the peer's known addresses.
+    private void TouchPeer(string? publicKeyB64, string ip)
     {
         if (string.IsNullOrEmpty(publicKeyB64)) return;
         var current = Peers;
         if (!current.TryGetValue(publicKeyB64, out var existing)) return;
         var wasOffline = existing.Presence == PeerPresence.Offline;
+        // It is back, and here. The address it was last at may have been given
+        // to another device while it was away.
+        if (wasOffline && existing.IP != ip) existing = existing.MovedTo(ip);
         existing.LastSeen = DateTime.UtcNow;
         existing.Presence = PeerPresence.Online;
         // Any inbound TCP traffic proves the peer is back — surface it at once
@@ -744,8 +783,9 @@ public sealed partial class AppModel : ObservableObject
         // chat header (which listens for the Peers change) refreshes too.
         if (wasOffline)
         {
-            Peers = new Dictionary<string, PeerInfo>(current);
+            Peers = new Dictionary<string, PeerInfo>(current) { [publicKeyB64] = existing };
             RefreshConversations();
+            DeliverQueued(publicKeyB64);
         }
     }
 
@@ -756,7 +796,7 @@ public sealed partial class AppModel : ObservableObject
     // only while that device is still recorded at the address that answered.
     private void MarkPeerReachable(string key, string ip)
     {
-        if (Peers.TryGetValue(key, out var p) && p.IP == ip) TouchPeer(key);
+        if (Peers.TryGetValue(key, out var p) && p.IP == ip) TouchPeer(key, ip);
     }
 
     // How long a non-contact peer may sit offline before it is dropped from the
@@ -1015,14 +1055,9 @@ public sealed partial class AppModel : ObservableObject
             LanLogger.Warn("Send", $"conversation {peer} has no identity key — not sending");
             return;
         }
-        var address = LiveAddress(peer);
-        // Relay is ONLY used when the peer is confirmed offline. If the peer is
-        // currently online and TCP fails, that is a transient error — queue locally
-        // but do not upload to the cloud relay to avoid spurious relay deliveries.
-        var peerIsOnline = address.Length > 0;
-        var relayIdHash = peerIsOnline ? null : RelayIdHashForPeerKey(peer);
-        LanLogger.Info("Send", $"routing for peer={peer[..8]} online={peerIsOnline} relay={relayIdHash is not null}");
-        MessagingService.Shared.SendText(text, address, peer, relayIdHash, replyTo);
+        // Where it goes, LAN or relay, is decided when it is actually written:
+        // see MessagingService.Route.
+        MessagingService.Shared.SendText(text, peer, replyTo);
     }
 
     public void SendTyping(bool active, string peer)
@@ -1044,15 +1079,14 @@ public sealed partial class AppModel : ObservableObject
     public void MarkConversationRead(string peer)
     {
         if (!Messages.TryGetValue(peer, out var list) || list.Count == 0) return;
-        var address = PeerId.IsKey(peer) ? LiveAddress(peer) : "";
+        var read = new List<string>();
         var anyChanged = false;
         foreach (var e in list)
         {
             if (!e.Incoming || e.ReadReceiptSent) continue;
             // Send read_receipt for any entry that has a stable ID (text messages
             // and file entries that carry a transfer_id as their MessageId).
-            if (e.MessageId is { } id && address.Length > 0)
-                MessagingService.Shared.SendReceipt("read_receipt", id, address);
+            if (!string.IsNullOrEmpty(e.MessageId)) read.Add(e.MessageId);
             e.ReadReceiptSent = true;
             anyChanged = true;
         }
@@ -1062,6 +1096,7 @@ public sealed partial class AppModel : ObservableObject
             // that have no MessageId — MarkReadReceiptSent alone misses those.
             HistoryStore.Shared.MarkAllIncomingRead(peer);
             HistoryStore.Shared.Save();
+            MessagingService.Shared.SendReadReceipts(read, peer);
             OnPropertyChanged(nameof(Messages));
             RefreshConversations();
         }
@@ -1095,10 +1130,7 @@ public sealed partial class AppModel : ObservableObject
                     e.ReplyToSender    = null;
                 }
             }
-            // An empty address fails the LAN write at once and goes straight to
-            // the relay control record.
-            MessagingService.Shared.SendDeleteMessage(
-                entry.MessageId, LiveAddress(peer), peer, RelayIdHashForPeerKey(peer));
+            MessagingService.Shared.SendDeleteMessage(entry.MessageId, peer);
             OnPropertyChanged(nameof(Messages));
             RefreshConversations();
         }
@@ -1150,7 +1182,9 @@ public sealed partial class AppModel : ObservableObject
         // user didn't ask for.
         if (trimmed == entry.Text) return true;
 
-        var editedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
+        // Later than the last edit even if the clock has been set back since:
+        // both sides keep the newer of two edits.
+        var editedAt = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0, (entry.EditedAt ?? 0) + 0.001);
         if (!HistoryStore.Shared.ApplyEdit(messageId, peer, trimmed, editedAt, requireIncoming: false))
             return false;
         HistoryStore.Shared.Save();
@@ -1166,11 +1200,8 @@ public sealed partial class AppModel : ObservableObject
             }
         }
 
-        // An offline peer still gets it: the queued-message rewrite inside
-        // SendEditMessage, and the relay control record when the LAN write
-        // fails — which an empty address does at once.
-        MessagingService.Shared.SendEditMessage(messageId, trimmed, LiveAddress(peer), peer, editedAt,
-                                                RelayIdHashForPeerKey(peer));
+        // An offline peer still gets it, through the relay or when it is back.
+        MessagingService.Shared.SendEditMessage(messageId, trimmed, peer, editedAt);
 
         OnPropertyChanged(nameof(Messages));
         RefreshConversations();
@@ -1180,12 +1211,6 @@ public sealed partial class AppModel : ObservableObject
     /// <summary>
     /// The peer's relay mailbox address, from the live session cache or the
     /// saved contact.
-    ///
-    /// Unlike SendMessage, this is not gated on the peer being offline. A new
-    /// message that fails a TCP write stays in the pending queue and retries;
-    /// an edit or delete has no queue, so it is simply lost if the one write
-    /// fails. Both operations are idempotent, so a relay copy that turns out to
-    /// be redundant costs nothing.
     /// </summary>
     private string? RelayIdHashForPeerKey(string key) =>
         _peerRelayIdHashes.GetValueOrDefault(key)
@@ -1278,35 +1303,19 @@ public sealed partial class AppModel : ObservableObject
     /// Worker while a peer was unreachable deliver promptly without a restart.
     private void StartRelayPolling()
     {
+        // Settings refuses such an address now, but an older version saved it.
+        if (ConfigStore.Shared.Config.RelayEnabled
+            && RelayEndpoint.Problem(ConfigStore.Shared.Config.RelayWorkerUrl) is { } problem)
+            LanLogger.Warn("Relay", $"relay is off: {problem}");
         _ = FetchRelayMessagesAsync("startup");
-        RetryRelayOutbox();
+        MessagingService.Shared.PumpRelay();
         _relayPollTimer = new DispatcherTimer { Interval = RelayPollInterval };
         _relayPollTimer.Tick += (_, _) =>
         {
             _ = FetchRelayMessagesAsync("poll");
-            RetryRelayOutbox();
+            MessagingService.Shared.PumpRelay();
         };
         _relayPollTimer.Start();
-    }
-
-    /// Retries the cloud-relay upload for any locally-queued message whose
-    /// store was never confirmed by the Worker (transient failure, cold
-    /// start, a momentarily full inbox, etc). Runs on the same cadence as
-    /// the inbox poll so a message that failed to upload isn't stuck relying
-    /// solely on both peers later being on the LAN simultaneously.
-    private void RetryRelayOutbox()
-    {
-        var unconfirmed = ConfigStore.Shared.Config.PendingMessages.Where(m => !m.RelayStored).ToList();
-        foreach (var msg in unconfirmed)
-        {
-            // Same relay-hash resolution as SendMessage: prefer the live
-            // session cache, fall back to the contact's persisted hash.
-            _peerRelayIdHashes.TryGetValue(msg.PeerPublicKeyB64, out var hash);
-            hash ??= ConfigStore.Shared.Config.Contacts
-                .FirstOrDefault(c => c.PublicKeyB64 == msg.PeerPublicKeyB64)?.RelayIdHash;
-            if (string.IsNullOrEmpty(hash)) continue;
-            MessagingService.Shared.RetryRelayStore(msg.MessageId, hash);
-        }
     }
 
     /// Fetches messages waiting in the cloud relay Worker mailbox and dispatches
@@ -1323,7 +1332,8 @@ public sealed partial class AppModel : ObservableObject
         try
         {
             LanLogger.Info("Relay", $"fetch start reason={reason}");
-            var msgs = await RelayClient.Shared.FetchPendingAsync();
+            var (msgs, malformed) = await RelayClient.Shared.FetchPendingAsync();
+            MessagingService.Shared.DiscardRelayRecords(malformed);
             if (msgs.Count == 0)
             {
                 LanLogger.Info("Relay", $"fetch done reason={reason} — no pending messages");
@@ -1435,6 +1445,8 @@ public sealed partial class AppModel : ObservableObject
             Username     = username,
             LastIP       = lastIP,
             PhotoB64     = photoB64,
+            // Already announced, and not announced again until the next beacon.
+            RelayIdHash  = _peerRelayIdHashes.GetValueOrDefault(publicKeyB64),
         });
         ConfigStore.Shared.Save();
         RefreshConversations();
@@ -1487,6 +1499,8 @@ public sealed partial class AppModel : ObservableObject
     private void WireDelegates()
     {
         MessagingService.Shared.SetDispatcherQueue(_dq);
+        MessagingService.Shared.Route = key =>
+            new MessagingService.PeerRoute(LiveAddress(key), RelayIdHashForPeerKey(key));
         FileTransferService.Shared.SetDispatcherQueue(_dq);
 
         MessagingService.Shared.OnPeerReachable    = MarkPeerReachable;
@@ -1508,7 +1522,7 @@ public sealed partial class AppModel : ObservableObject
             // from the new address decrypts.
             if (pkt.RefreshesPresence && pkt.SenderPublicKeyB64 is { Length: > 0 } sender
                 && IsBoundAddress(sender, pkt.SenderIP))
-                TouchPeer(sender);
+                TouchPeer(sender, pkt.SenderIP);
             switch (pkt)
             {
                 case ValidatedText or ValidatedTyping or ValidatedReceipt or ValidatedDelete
@@ -1572,18 +1586,17 @@ public sealed partial class AppModel : ObservableObject
             MessageStatusUpdated?.Invoke(peer, msgId, status);
         };
 
-        MessagingService.Shared.OnDeliveryPathUpdate = msgId =>
+        MessagingService.Shared.OnDeliveryPathUpdate = (msgId, onRelay) =>
         {
-            // The message's conversation isn't known to the caller (a relay
-            // outbox retry only has the messageId), so scan for it.
+            // Scanned for by id, mirroring HistoryStore.MarkRelayDelivery.
             foreach (var list in Messages.Values)
             {
                 var entry = list.FirstOrDefault(e => e.MessageId == msgId);
                 if (entry is null) continue;
-                entry.DeliveryPath = "relay";
+                entry.DeliveryPath = onRelay ? "relay" : null;
                 break;
             }
-            MessageDeliveryPathUpdated?.Invoke(msgId);
+            MessageDeliveryPathUpdated?.Invoke(msgId, onRelay);
         };
 
         MessagingService.Shared.OnMessageDeleted = (peer, messageId) =>

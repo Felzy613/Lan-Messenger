@@ -13,10 +13,10 @@ import Foundation
 /// message was edited or deleted. Two consequences that matter:
 ///
 ///  * The record is stored under its own fresh `message_id`, never the target's.
-///    The Worker dedups `/store` on `message_id` and returns `{ok:true,
-///    duplicate:true}` for a repeat, so re-uploading under the original's id
-///    would be silently discarded while reporting success. A fresh id also means
-///    this works whether or not the original is still sitting in the mailbox.
+///    The Worker answers a repeated id without storing it as a replacement
+///    (older ones discard it outright), so re-uploading under the original's id
+///    would change nothing while reporting success. A fresh id also means this
+///    works whether or not the original is still sitting in the mailbox.
 ///  * A client older than 1.7 has no idea what this is and renders the marker
 ///    line as a literal chat message. Both ends need 1.7+ for relayed edits.
 enum RelayControlOp: String, Codable {
@@ -82,5 +82,42 @@ struct RelayControlEnvelope: Equatable {
     /// not the target's id — see the type's note on Worker dedup.
     static func newRecordId() -> String {
         UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
+}
+
+/// The quote of a reply that goes through the relay.
+///
+/// Encrypted like the message, but beside it rather than inside: a client that
+/// does not know the two extra fields ignores them and still shows the message,
+/// where a marker in the text would be shown to the user as it is.
+struct RelayReply: Codable, Equatable {
+    var messageId: String
+    var preview: String?
+    var sender: String?
+
+    enum CodingKeys: String, CodingKey {
+        case messageId = "reply_to_message_id"
+        case preview = "reply_to_preview"
+        case sender = "reply_to_sender"
+    }
+
+    /// Bound to the message it belongs to, and never equal to a message's own
+    /// AAD, so neither ciphertext can be passed off as the other.
+    static func aad(for messageId: String) -> Data { Data("reply:\(messageId)".utf8) }
+
+    func sealed(for peer: String, messageId: String) -> (b64: String, nonceB64: String)? {
+        guard let json = try? JSONEncoder().encode(self),
+              let (nonce, ciphertext) = try? SessionCrypto.encryptForPeer(
+                myPrivate: KeyManager.shared.privateKey, peerPublicKeyB64: peer,
+                plaintext: json, aad: Self.aad(for: messageId)) else { return nil }
+        return (ciphertext, nonce)
+    }
+
+    static func open(_ msg: RelayPendingMessage) -> RelayReply? {
+        guard let ciphertext = msg.replyB64, let nonce = msg.replyNonceB64,
+              let json = try? SessionCrypto.decryptFromPeer(
+                myPrivate: KeyManager.shared.privateKey, peerPublicKeyB64: msg.senderPublicKeyB64,
+                nonceB64: nonce, ciphertextB64: ciphertext, aad: aad(for: msg.messageId)) else { return nil }
+        return try? JSONDecoder().decode(RelayReply.self, from: json)
     }
 }

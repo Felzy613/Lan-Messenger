@@ -31,12 +31,29 @@ public sealed partial class ComposerControl : UserControl
     private bool             _isAttachmentPickerOpen;
 
     // Backing text for the composer input — used to save/restore per-conversation
-    // drafts when the user switches peers without sending.
+    // drafts when the user switches peers without sending. Setting it is not
+    // typing: whatever was being typed is over, and showing a saved draft must
+    // not tell the peer that somebody is writing to them.
     public string Text
     {
         get => InputBox.Text;
-        set => InputBox.Text = value;
+        set
+        {
+            _typingIdleTimer?.Stop();
+            if (_typingActive)
+            {
+                _typingActive   = false;
+                _lastTypingSent = DateTime.MinValue;
+                TypingChanged?.Invoke(false);
+            }
+            _shownText = value;
+            InputBox.Text = value;
+        }
     }
+
+    /// Text put there by the setter above. TextChanged comes later, by itself,
+    /// and cannot otherwise tell it from typing.
+    private string? _shownText;
 
     public bool IsAttachmentPickerOpen
     {
@@ -161,6 +178,10 @@ public sealed partial class ComposerControl : UserControl
     {
         // Matches macOS: greyed out and inert until there's a non-blank draft.
         SendBtn.IsEnabled = !string.IsNullOrWhiteSpace(InputBox.Text);
+
+        var shown = _shownText;
+        _shownText = null;
+        if (shown == InputBox.Text) return;
 
         _typingIdleTimer?.Stop();
         if (InputBox.Text.Length > 0)

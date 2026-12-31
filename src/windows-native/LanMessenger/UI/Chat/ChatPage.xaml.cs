@@ -243,11 +243,11 @@ public sealed partial class ChatPage : Page
     // and this is a no-op (the row will show the badge correctly whenever
     // that conversation is next opened, since AppModel already patched the
     // underlying MessageEntry).
-    private void OnMessageDeliveryPathUpdated(string msgId)
+    private void OnMessageDeliveryPathUpdated(string msgId, bool onRelay)
     {
         foreach (var row in _rows)
         {
-            if (row.MessageId == msgId) { row.DeliveredViaRelay = true; break; }
+            if (row.MessageId == msgId) { row.DeliveredViaRelay = onRelay; break; }
         }
     }
 
@@ -827,10 +827,12 @@ public sealed partial class ChatPage : Page
         else if (ReplyTarget is not null) SetReplyTarget(null);
     }
 
+    private TypingNotifier? _typing;
+
     private void OnTyping(bool active)
     {
-        if (_model is null || _model.SelectedConversationId is null) return;
-        _model.SendTyping(active, _model.SelectedConversationId);
+        _typing ??= new TypingNotifier((on, peer) => _model?.SendTyping(on, peer));
+        _typing.Update(active, _model?.SelectedConversationId);
     }
 
     // Synchronous Win32 file picker — replaces the WinRT FileOpenPicker that

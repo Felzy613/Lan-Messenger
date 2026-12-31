@@ -308,13 +308,12 @@ Edit extension:
 - Attachments (`__FILE__:` text) and deleted messages are never editable.
 - Older clients reject `edit_message` as an unknown type and keep showing the
   original text.
-- When the LAN write fails, edits and deletes fall back to a relay **control
-  record** — an ordinary relay record whose plaintext is `__CTRL__:{json}`.
-  It MUST use a fresh `message_id`, never the target's: the Worker dedups
-  `/store` by `message_id` and answers a repeat with
-  `{"ok":true,"duplicate":true}`, so a re-post under the original's id is
-  discarded while reporting success. The Worker itself needs no changes and
-  learns nothing.
+- An edit or delete is saved in `pending_controls` until a LAN write succeeds.
+  While the peer is away it also goes out as a relay **control record** — an
+  ordinary relay record whose plaintext is `__CTRL__:{json}`. It MUST use a
+  fresh `message_id`, never the target's: a repeated id never replaces what the
+  Worker stores, so a re-post under the original's id changes nothing while
+  reporting success. The Worker cannot tell it from a message.
 
 ## Platform-Specific Gotchas
 
@@ -361,6 +360,11 @@ Edit extension:
   DLLs app-local and the Inno installer also chain-installs `vc_redist.x64.exe`.
 - `DiscoveryService` disables `SIO_UDP_CONNRESET` so ICMP port unreachable does
   not poison UDP sockets.
+- `new TcpClient()` makes a dual-stack socket, and on the test PC a read on one
+  returned end-of-stream the moment we half-closed it, with the peer still
+  connected. Waiting for the peer after `Shutdown(Send)` then waits for nothing
+  and a reset passes for a delivery. Pass `AddressFamily.InterNetwork`. Covered
+  by `FrameWriteTests`.
 - Windows filename sanitization treats both `/` and `\` as path separators.
 - Windows keeps peer records when offline so public keys remain available for
   offline queueing.
@@ -1029,10 +1033,20 @@ Use the smallest sufficient set for the change:
   temp directory. History stores absolute paths, and temp is swept between
   reboots, so the bubble becomes "File no longer available" the next day.
 - Do not assume re-posting to the relay under an existing `message_id` replaces
-  anything. The Worker dedups and returns `{"ok":true,"duplicate":true}`, which
-  every client treats as a successful store — so the stale copy stays and the
-  peer receives the superseded text. Supersede a relay copy with a *new* record
-  (a control record), never by re-uploading the old id.
+  anything. The first copy stays, the answer is still `"ok":true`, and the peer
+  receives the superseded text. Supersede a relay copy with a *new* record
+  (a control record), never by re-uploading the old id. The same id is right only
+  for the same message once its copy has expired, and only when the Worker
+  answered `"tracked":true`: an older one cannot say that the first copy was
+  collected, so the re-post brings back a message its reader may have deleted.
+- Do not queue a message only after its send has failed. Quitting while it said
+  "Sending" lost it, with nothing anywhere to show for it. `sendText`/`SendText`
+  saves to `pending_messages` first; a LAN write, a receipt or the relay's
+  `collected` takes it out. Covered by `testAMessageIsSavedBeforeItsFirstAttempt`
+  and its Windows twin.
+- Do not write an id to `DeliveredLedger` when a message is received. It is for
+  ids that have *left* history. Noted on receipt, a crash before history is saved
+  loses the message and has its re-send refused as a duplicate.
 - Do not let an inbound `edit_message` or `delete_message` rewrite or blank one
   of our own outgoing messages. The peer knows every `message_id` we ever sent them, so without the
   `requireIncoming` gate in `HistoryStore.applyEdit`/`ApplyEdit` a peer can

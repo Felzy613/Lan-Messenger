@@ -28,6 +28,10 @@ public sealed class MessageEntry
     // message in the thread; EditedAt records when the edit happened.
     [JsonPropertyName("edited")]            public bool   Edited           { get; set; }
     [JsonPropertyName("edited_at")]         public double? EditedAt        { get; set; }
+    // Set on an incoming message that has been read here while its sender could
+    // not be told. ReadReceiptSent really means "read"; this is the part of its
+    // name it could not promise. Cleared when the receipt is written.
+    [JsonPropertyName("read_receipt_owed")] public bool   ReadReceiptOwed  { get; set; }
 
     // Identity comparison used by deletion/removal — prefer MessageId when both
     // entries have one, otherwise fall back to timestamp+sender+text+direction.
@@ -170,8 +174,56 @@ public sealed class HistoryStore
         if (!_history.TryGetValue(peer, out var list))
             list = _history[peer] = [];
         list.Add(entry);
-        if (list.Count > MaxEntriesPerPeer)
-            _history[peer] = list.TakeLast(MaxEntriesPerPeer).ToList();
+        if (list.Count <= MaxEntriesPerPeer) return;
+        RememberDelivered(list.SkipLast(MaxEntriesPerPeer), peer);
+        _history[peer] = list.TakeLast(MaxEntriesPerPeer).ToList();
+    }
+
+    /// Entries about to leave history: a copy that arrives later must still be
+    /// recognised as one we have had. See DeliveredLedger.
+    private static void RememberDelivered(IEnumerable<MessageEntry> entries, string peer) =>
+        DeliveredLedger.Shared.Record(
+            entries.Where(e => e.Incoming && !string.IsNullOrEmpty(e.MessageId)).Select(e => e.MessageId!), peer);
+
+    /// Completes once every save requested so far has been written.
+    public Task WhenSavedAsync() => FlushAsync();
+
+    /// <summary>
+    /// Puts right what an earlier run left as "Sending" when it stopped. A
+    /// message still queued is just that. One that is not was never saved for a
+    /// retry (versions before the outbox kept it first), so nothing will ever
+    /// send it, and saying "Sending" for good hides that. Attachments have a
+    /// queue of their own.
+    /// </summary>
+    public void SettleInterruptedSends(ISet<string> queued)
+    {
+        var changed = false;
+        foreach (var e in _history.Values.SelectMany(list => list))
+        {
+            if (e.Incoming || e.Status != MessageStatus.Sending
+                || e.Text.StartsWith("__FILE__:", StringComparison.Ordinal)) continue;
+            e.Status = e.MessageId is { } id && queued.Contains(id) ? MessageStatus.Queued : MessageStatus.Failed;
+            changed = true;
+        }
+        if (changed) Save();
+    }
+
+    // MARK: - Read receipts still to be sent
+
+    public void MarkReadReceiptsOwed(IEnumerable<string> messageIds, string peer)
+    {
+        var ids = messageIds.ToHashSet();
+        foreach (var e in Entries(peer).Where(e => e.Incoming && e.MessageId is not null && ids.Contains(e.MessageId)))
+            e.ReadReceiptOwed = true;
+    }
+
+    /// Oldest first. Bounded by the history cap.
+    public string? FirstOwedReadReceipt(string peer) =>
+        Entries(peer).FirstOrDefault(e => e.ReadReceiptOwed && !string.IsNullOrEmpty(e.MessageId))?.MessageId;
+
+    public void ClearOwedReadReceipt(string messageId, string peer)
+    {
+        foreach (var e in Entries(peer).Where(e => e.MessageId == messageId)) e.ReadReceiptOwed = false;
     }
 
     /// <summary>
@@ -206,18 +258,21 @@ public sealed class HistoryStore
 
     // Marks a message entry as having transited the cloud relay. Called once
     // the Worker has *confirmed* an outgoing message was stored (see
-    // MessagingService.MarkRelayStored). Scans every bucket rather than
+    // MessagingService.ShowOnRelay). Scans every bucket rather than
     // taking a conversation id — an outgoing message's bucket is known at send
     // time, but retries of a failed store (fired from the relay-outbox retry
     // loop, which only knows the messageId) need to find it without
     // re-resolving the conversation from state that may have changed since.
-    public void MarkRelayDelivery(string messageId)
+    //
+    // `stored` is false once that copy has expired unconfirmed: the message is
+    // simply queued again, and must not go on saying "via relay".
+    public void MarkRelayDelivery(string messageId, bool stored = true)
     {
         foreach (var list in _history.Values)
         {
             var entry = list.FirstOrDefault(e => e.MessageId == messageId);
             if (entry is null) continue;
-            entry.DeliveryPath = "relay";
+            entry.DeliveryPath = stored ? "relay" : null;
             return;
         }
     }
@@ -292,6 +347,9 @@ public sealed class HistoryStore
     ///
     /// Attachments and already-deleted messages are never editable — a
     /// "__FILE__:" text is a local path, not a body the peer can replace.
+    ///
+    /// Edits can arrive out of order: one waits in the relay mailbox while a
+    /// later one is written over the LAN. Only a newer edit replaces an older.
     /// </summary>
     public bool ApplyEdit(string messageId, string peer, string newText, double editedAt, bool requireIncoming)
     {
@@ -302,6 +360,7 @@ public sealed class HistoryStore
             if (e.Incoming != requireIncoming) continue;
             if (e.Deleted) continue;
             if (e.Text.StartsWith("__FILE__:", StringComparison.Ordinal)) continue;
+            if (!double.IsFinite(editedAt) || editedAt <= (e.EditedAt ?? double.NegativeInfinity)) continue;
             e.Text     = newText;
             e.Edited   = true;
             e.EditedAt = editedAt;
@@ -316,9 +375,14 @@ public sealed class HistoryStore
     {
         if (!_history.TryGetValue(peer, out var list)) return;
         var idx = list.FindIndex(e => MessageEntry.SameEntry(e, matching));
-        if (idx >= 0) list.RemoveAt(idx);
+        if (idx < 0) return;
+        RememberDelivered([list[idx]], peer);
+        list.RemoveAt(idx);
     }
 
     // Drops all messages for a conversation. Caller is responsible for persisting via Save().
-    public void Delete(string peer) => _history.Remove(peer);
+    public void Delete(string peer)
+    {
+        if (_history.Remove(peer, out var removed)) RememberDelivered(removed, peer);
+    }
 }
