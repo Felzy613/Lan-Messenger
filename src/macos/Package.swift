@@ -37,6 +37,11 @@ let package = Package(
                     "-framework", "Security",
                     "-framework", "ServiceManagement",
                 ]),
+            ],
+            linkerSettings: [
+                // The video preview. Asking is not enough to keep it linked;
+                // see MoviePlayerView.
+                .linkedFramework("AVKit"),
             ]
         ),
         .testTarget(

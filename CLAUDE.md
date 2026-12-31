@@ -1043,6 +1043,28 @@ Use the smallest sufficient set for the change:
   at that moment); fixed app assets such as the tray `.ico` may keep the cache.
   On macOS the cache is ours — `ThumbnailCache` keys on path plus the file's
   modification date and size, and must keep doing so.
+- Do not decode a received picture with `NSImage(contentsOf:)`, or with a
+  `BitmapImage` that sets only `DecodePixelWidth`. Its size is whatever the
+  sender wrote in the header: a 50 KB PNG can claim 20,000 × 20,000 and cost
+  gigabytes. Go through `BoundedImage` / `ImageDecodeLimit`, which refuse an
+  absurd claim before decoding. Downsampling alone is not enough: ImageIO
+  unpacks a GIF or an interlaced PNG whole before it scales it down. On Windows a
+  bad picture is reported by `ImageFailed`, never by an exception, so a `try`
+  around the load catches nothing and leaves an empty bubble.
+- Do not use SwiftUI's `VideoPlayer`. It lives in `_AVKit_SwiftUI`, which needs
+  AVKit loaded but does not load it, and the linker drops an AVKit that no code
+  refers to, whatever the build settings say, so clicking a film ended the app.
+  `MoviePlayerView` names `AVPlayerView` itself, which is what keeps the link.
+  Check with `otool -L`, not by reading `Package.swift`.
+- Do not take "the window is open" to mean "the user is reading". It must be in
+  front too, or a message is reported read to its sender while the user is in
+  another app. `ReadingState` holds the rule: on Windows for toasts and read
+  receipts alike (`MarkShownConversationRead` applies it when the window comes
+  forward), on macOS for notifications, where `ChatView` gates read receipts on
+  `controlActiveState` to the same effect.
+- Do not ask which conversation is selected after an `await`. The user may have
+  opened another one: a pasted or dropped file went to whichever chat was open
+  by the time the clipboard had been read. Note the target first.
 - Do not choose an avatar colour with a per-process hash. Swift's
   `String.hashValue` and .NET's `string.GetHashCode()` are both reseeded on
   every launch, so each contact changes colour at every restart and the two

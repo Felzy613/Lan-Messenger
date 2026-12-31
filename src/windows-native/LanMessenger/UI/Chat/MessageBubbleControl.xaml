@@ -73,6 +73,7 @@
                                 Visibility="Collapsed">
                             <Grid>
                                 <Image x:Name="ReplyChipImage"
+                                       ImageFailed="ReplyChipImage_ImageFailed"
                                        Stretch="UniformToFill"
                                        Visibility="Collapsed" />
                                 <FontIcon x:Name="ReplyChipIcon"
@@ -106,6 +107,7 @@
                         Tapped="MediaTile_Tapped">
                     <Grid>
                         <Image x:Name="ImagePreview"
+                               ImageFailed="ImagePreview_ImageFailed"
                                Stretch="Uniform"
                                MaxWidth="280"
                                MaxHeight="280" />

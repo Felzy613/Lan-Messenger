@@ -22,6 +22,29 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
     /// bundle to check any UI change.
     private var isBundled: Bool { Bundle.main.bundleIdentifier != nil }
 
+    /// Told which conversation a clicked notification was about, or nil when
+    /// the notification did not say. Called on the main queue.
+    ///
+    /// A click can be what started the app, and then it is delivered before
+    /// there is a model to open anything. It is kept until this is set.
+    var onOpened: ((String?) -> Void)? {
+        didSet {
+            guard let onOpened, let click = undeliveredClicks.last else { return }
+            undeliveredClicks = []
+            // Not from inside whatever is setting this: that is the model's own
+            // initialiser, and opening a conversation publishes changes.
+            DispatchQueue.main.async { onOpened(click) }
+        }
+    }
+    private var undeliveredClicks: [String?] = []
+
+    /// Must run before the app finishes launching: macOS hands over the click
+    /// that started the app at that moment, and drops it if nobody is listening.
+    func startListening() {
+        guard isBundled else { return }
+        UNUserNotificationCenter.current().delegate = self
+    }
+
     func requestAuthorization() {
         guard isBundled else {
             NetLogger.info("Notify", "unbundled process — notifications disabled")
@@ -43,20 +66,55 @@ final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
         completionHandler([.banner, .sound])
     }
 
-    func showMessage(from sender: String, text: String) {
-        let content = UNMutableNotificationContent()
-        content.title = sender
-        content.body = String(text.prefix(80))
-        content.sound = .default
-        deliver(content: content, id: "msg-\(UUID().uuidString)")
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        // Swiping a notification away also lands here, and must not open a window.
+        let clicked = response.actionIdentifier == UNNotificationDefaultActionIdentifier
+        let conversation = Self.conversation(in: response.notification.request.content)
+        DispatchQueue.main.async {
+            if clicked { self.noteClick(on: conversation) }
+            completionHandler()
+        }
     }
 
-    func showFileReceived(from sender: String, filename: String) {
+    func noteClick(on conversation: String?) {
+        if let onOpened {
+            onOpened(conversation)
+        } else {
+            undeliveredClicks.append(conversation)
+        }
+    }
+
+    // MARK: - Content
+
+    /// The conversation id (`PeerID`) travels in the notification itself, so a
+    /// click still knows its thread after a restart.
+    private static let conversationKey = "conversation"
+
+    static func content(title: String, body: String, conversation: String) -> UNMutableNotificationContent {
         let content = UNMutableNotificationContent()
-        content.title = "File from \(sender)"
-        content.body = filename
+        content.title = title
+        content.body = body
         content.sound = .default
-        deliver(content: content, id: "file-\(UUID().uuidString)")
+        content.userInfo = [conversationKey: conversation]
+        return content
+    }
+
+    static func conversation(in content: UNNotificationContent) -> String? {
+        content.userInfo[conversationKey] as? String
+    }
+
+    func showMessage(in conversation: String, from sender: String, text: String) {
+        deliver(content: Self.content(title: sender, body: String(text.prefix(80)), conversation: conversation),
+                id: "msg-\(UUID().uuidString)")
+    }
+
+    func showFileReceived(in conversation: String, from sender: String, filename: String) {
+        deliver(content: Self.content(title: "File from \(sender)", body: filename, conversation: conversation),
+                id: "file-\(UUID().uuidString)")
     }
 
     private func deliver(content: UNMutableNotificationContent, id: String) {

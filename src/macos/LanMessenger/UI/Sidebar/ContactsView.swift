@@ -8,6 +8,8 @@ struct ContactsView: View {
     @State private var showPeerScanner = false
     @State private var searchQuery = ""
     @State private var editingContact: ContactConfig? = nil
+    /// Waiting for an answer to "Remove contact?".
+    @State private var contactToRemove: ContactConfig? = nil
 
     private var filtered: [ContactConfig] {
         guard !searchQuery.trimmingCharacters(in: .whitespaces).isEmpty else { return contacts }
@@ -60,9 +62,7 @@ struct ContactsView: View {
                                 contactRow(contact)
                             }
                             .onDelete { indices in
-                                let toRemove = indices.map { filtered[$0].publicKeyB64 }
-                                for key in toRemove { model.deleteContact(publicKeyB64: key) }
-                                contacts = ConfigStore.shared.config.contacts
+                                contactToRemove = indices.first.map { filtered[$0] }
                             }
                         } header: {
                             Text("Contacts")
@@ -100,8 +100,31 @@ struct ContactsView: View {
                     onCancel: { editingContact = nil }
                 )
             }
+            // Removing a contact takes the whole conversation with it, so it
+            // asks, the way deleting the conversation does. Escape cancels, and
+            // Return does nothing. Same words as ContactsDialog.cs.
+            .confirmationDialog(
+                "Remove contact?",
+                isPresented: Binding(get: { contactToRemove != nil },
+                                     set: { if !$0 { contactToRemove = nil } }),
+                titleVisibility: .visible,
+                presenting: contactToRemove
+            ) { contact in
+                Button("Remove", role: .destructive) {
+                    model.deleteContact(publicKeyB64: contact.publicKeyB64)
+                    contacts = ConfigStore.shared.config.contacts
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { contact in
+                Text(Self.removalWarning(name: contact.username))
+            }
         }
         .frame(minWidth: 380, minHeight: 460)
+    }
+
+    static func removalWarning(name: String) -> String {
+        "\(name) will be removed from your contacts, and all your messages with them will be "
+            + "removed from this device. This cannot be undone."
     }
 
     // MARK: - Subviews
@@ -159,8 +182,7 @@ struct ContactsView: View {
                 } label: { Label("Edit", systemImage: "pencil") }
                 Divider()
                 Button(role: .destructive) {
-                    model.deleteContact(publicKeyB64: contact.publicKeyB64)
-                    contacts = ConfigStore.shared.config.contacts
+                    contactToRemove = contact
                 } label: { Label("Remove", systemImage: "trash") }
             } label: {
                 Image(systemName: "ellipsis")

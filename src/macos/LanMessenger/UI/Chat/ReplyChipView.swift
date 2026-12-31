@@ -127,7 +127,7 @@ struct ReplyChipView: View {
             let raw: NSImage?
             switch k {
             case .image:
-                raw = NSImage(contentsOfFile: path)
+                raw = BoundedImage.thumbnail(at: path)
             case .video:
                 let asset = AVURLAsset(url: URL(fileURLWithPath: path))
                 let gen   = AVAssetImageGenerator(asset: asset)

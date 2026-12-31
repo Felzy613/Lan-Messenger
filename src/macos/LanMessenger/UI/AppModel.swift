@@ -372,6 +372,12 @@ final class AppModel: ObservableObject {
         removeOwnContact()
         migrateConversationLists()
         loadHistory()
+        // After the history, because the click that started the app is delivered
+        // as soon as this is set and has to find its conversation.
+        NotificationService.shared.onOpened = { [weak self] conversation in
+            if let conversation { self?.openConversation(conversation) }
+            WindowController.showMainWindow()
+        }
         startPeerTimeoutTimer()
         applyDockPolicy()
         reconcileLoginItem()
@@ -1389,6 +1395,27 @@ final class AppModel: ObservableObject {
         selectedPeerID = publicKeyB64
     }
 
+    /// Selects an existing thread, for a clicked notification. Unlike
+    /// startConversation the sender need not be a saved contact. False when the
+    /// thread is gone, because a notification can outlive it.
+    @discardableResult
+    func openConversation(_ peer: String) -> Bool {
+        guard messages[peer] != nil else { return false }
+        selectedPeerID = peer
+        return true
+    }
+
+    /// Whether the user could be reading this conversation right now. The
+    /// selection alone does not say so: it outlives a closed, minimised or
+    /// covered window.
+    private func isReading(_ peer: String) -> Bool {
+        ReadingState.isReading(
+            conversation: peer,
+            selected: selectedPeerID,
+            appActive: NSApp.isActive,
+            windowOnScreen: WindowController.isMainWindowOnScreen)
+    }
+
     // Adds a discovered peer to the saved contacts list. Pass an optional custom name
     // (the WhatsApp-style "name your contact" prompt) — falls back to the peer's
     // self-advertised username if nil/empty.
@@ -1509,16 +1536,8 @@ final class AppModel: ObservableObject {
                 ConfigStore.shared.save()
             }
             self.refreshConversations()
-            // Only suppress the notification if the window is actually visible
-            // AND the user is already looking at this conversation. When the window
-            // is closed/minimized, selectedPeerID stays set to the last peer, so we
-            // must not let it block notifications for that peer.
-            let windowVisible = NSApp.windows.contains {
-                $0.isVisible && $0.canBecomeMain && !($0 is NSPanel)
-            }
-            let isViewingConversation = windowVisible && self.selectedPeerID == peer
-            if entry.incoming && !isViewingConversation {
-                NotificationService.shared.showMessage(from: entry.sender, text: entry.text)
+            if entry.incoming && !self.isReading(peer) {
+                NotificationService.shared.showMessage(in: peer, from: entry.sender, text: entry.text)
             }
         }
         MessagingService.shared.onStatusUpdate = { [weak self] peer, msgId, status in
@@ -1625,7 +1644,7 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             // Its chunks decrypted under the key, so the device is at `address`.
             self.notePeerAddress(key: peer, ip: address, sender: sender)
-            NotificationService.shared.showFileReceived(from: sender, filename: url.lastPathComponent)
+            NotificationService.shared.showFileReceived(in: peer, from: sender, filename: url.lastPathComponent)
             // Prefix "__FILE__:" so MessageBubbleView can render a file bubble with an Open button.
             let entry = MessageEntry(
                 sender: sender,

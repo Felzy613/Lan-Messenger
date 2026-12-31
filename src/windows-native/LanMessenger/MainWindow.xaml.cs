@@ -55,7 +55,11 @@ public sealed partial class MainWindow : Window
         // the Archived page is translucent glass, and the placeholder's title
         // and line of text showed through it, on top of its own empty state.
         ContentFrame.RegisterPropertyChangedCallback(ContentControl.ContentProperty, (_, _) =>
-            NoConversationState.Visibility = ContentFrame.Content is null ? Visibility.Visible : Visibility.Collapsed);
+        {
+            NoConversationState.Visibility = ContentFrame.Content is null ? Visibility.Visible : Visibility.Collapsed;
+            Model.IsChatShown = ContentFrame.Content is ChatPage;
+            Model.MarkShownConversationRead();
+        });
 
         // Point the code-behind palette (bubbles, dots, check marks) at the
         // light or dark colors. XAML colors follow ThemeDictionaries on their
@@ -98,6 +102,13 @@ public sealed partial class MainWindow : Window
             if (e.PropertyName == nameof(AppModel.ShowMigrationPrompt) &&
                 Model.ShowMigrationPrompt)
                 ShowMigrationDialog();
+
+            // The open conversation was archived or deleted. The chat page has
+            // nobody to write to now, and left on screen it took whatever was
+            // typed and threw it away.
+            if (e.PropertyName == nameof(AppModel.SelectedConversationId) &&
+                Model.SelectedConversationId is null && ContentFrame.Content is ChatPage)
+                ContentFrame.Content = null;
 
             if (e.PropertyName == nameof(AppModel.TotalUnreadCount))
             {
@@ -206,6 +217,8 @@ public sealed partial class MainWindow : Window
     {
         var active = args.WindowActivationState != WindowActivationState.Deactivated;
         Model.IsWindowFocused = active;
+        // Whatever arrived while another app was in front is on screen now.
+        if (active) Model.MarkShownConversationRead();
         AppTitleText.Opacity = active ? 1.0 : 0.6;
     }
 
@@ -340,9 +353,10 @@ public sealed partial class MainWindow : Window
             var nowVisible = op.State != OverlappedPresenterState.Minimized;
             if (Model.IsWindowVisible == nowVisible) return;
             Model.IsWindowVisible = nowVisible;
-            // Catch up on any unread messages that arrived while minimized.
-            if (nowVisible && Model.SelectedConversationId is not null)
-                Model.MarkConversationRead(Model.SelectedConversationId);
+            // Catch up on any unread messages that arrived while minimized. Here
+            // as well as in OnWindowActivated, because which of the two comes
+            // first is not fixed and it takes both to say the window is in front.
+            if (nowVisible) Model.MarkShownConversationRead();
             // …and land on them. The page is never unloaded while minimized,
             // so nothing else re-runs the scroll.
             if (nowVisible) _chatPage?.OnWindowShown();
@@ -385,7 +399,7 @@ public sealed partial class MainWindow : Window
     }
 
     // A clicked toast opens the conversation it was about. Selected before the
-    // window is shown, because showing it marks the selected conversation read.
+    // window comes to the front, because that marks the selected conversation read.
     private void OpenFromNotification(string? conversationId)
     {
         if (conversationId is not null && Model.OpenConversation(conversationId)) ShowChatPage();
@@ -405,10 +419,11 @@ public sealed partial class MainWindow : Window
         if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
         // Mark the current conversation read now that the user can see it.
-        // This catches messages that arrived while the window was hidden.
+        // This catches messages that arrived while the window was hidden. If
+        // Windows did not let us take the foreground, OnWindowActivated does it
+        // when the user gets here.
         Model.IsWindowVisible = true;
-        if (Model.SelectedConversationId is not null)
-            Model.MarkConversationRead(Model.SelectedConversationId);
+        Model.MarkShownConversationRead();
         // Messages that arrived while hidden are below the fold; put the
         // thread back on the newest one.
         _chatPage?.OnWindowShown();

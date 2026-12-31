@@ -124,7 +124,7 @@ public sealed class ContactsDialog : ContentDialog
         Title   = "Remove contact?";
         Content = new TextBlock
         {
-            Text = $"Remove {contact?.Username ?? "contact"} and delete the conversation?",
+            Text = RemovalWarning(contact?.Username ?? "This contact"),
             TextWrapping = TextWrapping.Wrap,
         };
         PrimaryButtonText      = "Remove";
@@ -135,6 +135,11 @@ public sealed class ContactsDialog : ContentDialog
         DefaultButton = ContentDialogButton.Close;
         GlassDialog.Apply(this, destructive: true);
     }
+
+    /// The same words as macOS (ContactsView.removalWarning).
+    public static string RemovalWarning(string name) =>
+        $"{name} will be removed from your contacts, and all your messages with them will be "
+        + "removed from this device. This cannot be undone.";
 
     // MARK: - Button dispatch
     //

@@ -2,7 +2,6 @@ import SwiftUI
 import AppKit
 import AVKit
 import AVFoundation
-import ImageIO
 
 // Inline image / video bubble rendered for received or sent media files.
 // Falls back to the regular file bubble when the file is missing on disk.
@@ -39,7 +38,7 @@ struct MediaBubbleView: View {
 
     @State private var thumbnail: NSImage? = nil
     // Retained while the preview panel is on screen; released on close.
-    @State private var previewPanel: NSPanel? = nil
+    @State private var previewPanel: MediaPreviewPanel? = nil
     /// Pre-computed display frame for the loaded thumbnail (pt), used to give
     /// SwiftUI a fixed layout size so it never needs to solve aspect-ratio
     /// equations during a LazyVStack/VStack layout pass.
@@ -277,20 +276,28 @@ struct MediaBubbleView: View {
 
     @MainActor
     private func openPreviewPanel() {
+        // A double-click is two taps: without this it opened the film twice,
+        // both playing.
+        if let previewPanel {
+            previewPanel.makeKeyAndOrderFront(nil)
+            return
+        }
         let size = MediaPreviewSheet.frameSize(naturalSize: naturalImageSize, kind: kind)
-        let panel = EscapablePanel(
+        let panel = MediaPreviewPanel(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
         panel.title = filename
+        panel.player = kind == .video ? AVPlayer(url: url) : nil
+        panel.onClose = { previewPanel = nil }
         panel.center()
         panel.contentView = NSHostingView(rootView: MediaPreviewSheet(
             url: url,
             kind: kind,
             filename: filename,
-            naturalSize: naturalImageSize,
+            player: panel.player,
             onClose: { [weak panel] in panel?.close() }
         ))
         panel.makeKeyAndOrderFront(nil)
@@ -336,7 +343,7 @@ struct MediaBubbleView: View {
             () -> (Bool, NSImage?, CGSize, CGSize) in
             let exists = FileManager.default.fileExists(atPath: pathCopy)
             guard exists else { return (false, nil, .zero, .zero) }
-            let natSz: CGSize = kindCopy == .image ? Self.naturalImagePixelSize(at: pathCopy) : .zero
+            let natSz: CGSize = kindCopy == .image ? (BoundedImage.header(at: pathCopy)?.pixelSize ?? .zero) : .zero
             // Try the cache first.
             if let cached = ThumbnailCache.shared.thumbnail(for: pathCopy) {
                 let sz = Self.fitSize(natural: cached.size, maxWidth: maxW, maxHeight: maxH)
@@ -345,7 +352,7 @@ struct MediaBubbleView: View {
             let raw: NSImage?
             switch kindCopy {
             case .image:
-                raw = NSImage(contentsOfFile: pathCopy)
+                raw = BoundedImage.thumbnail(at: pathCopy)
             case .video:
                 raw = Self.makeVideoThumbnail(path: pathCopy)
             case .other:
@@ -418,20 +425,6 @@ struct MediaBubbleView: View {
             return nil
         }
     }
-
-    /// Read image pixel dimensions from the file header without decoding pixel data.
-    /// CGImageSource property values are CFNumber/NSNumber (integer), not CGFloat,
-    /// so we cast via Int to avoid the silent nil that `as? CGFloat` produces.
-    nonisolated private static func naturalImagePixelSize(at path: String) -> CGSize {
-        let url  = URL(fileURLWithPath: path) as CFURL
-        let opts = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let src   = CGImageSourceCreateWithURL(url, opts),
-              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, opts) as? [CFString: Any],
-              let pw    = props[kCGImagePropertyPixelWidth]  as? Int,
-              let ph    = props[kCGImagePropertyPixelHeight] as? Int
-        else { return .zero }
-        return CGSize(width: CGFloat(pw), height: CGFloat(ph))
-    }
 }
 
 // MARK: - Modal preview sheet
@@ -440,11 +433,13 @@ struct MediaPreviewSheet: View {
     let url: URL
     let kind: MediaKind
     let filename: String
-    var naturalSize: CGSize? = nil
+    /// The film to play. The panel owns it, because only the panel knows when
+    /// it has been closed.
+    var player: AVPlayer? = nil
     var onClose: (() -> Void)? = nil
 
     @State private var image: NSImage? = nil
-    @State private var player: AVPlayer? = nil
+    @State private var imageFailed = false
 
     /// Window size based on the image's natural pixel dimensions.
     /// Caps at the visible screen area with an 80 pt margin on each axis.
@@ -492,38 +487,62 @@ struct MediaPreviewSheet: View {
                         // images), supports scroll/pinch zoom for large images,
                         // and resizes with the window.
                         ZoomableImageView(image: img)
+                    } else if imageFailed {
+                        cannotPreview
                     } else {
                         ProgressView().controlSize(.large)
                     }
                 case .video:
-                    if let player = player {
-                        VideoPlayer(player: player)
+                    if let player {
+                        MoviePlayerView(player: player)
                             .onAppear { player.play() }
-                            .onDisappear { player.pause() }
                     } else {
-                        ProgressView().controlSize(.large)
+                        cannotPreview
                     }
                 case .other:
-                    Text("Cannot preview file").foregroundStyle(.secondary)
+                    cannotPreview
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.black.opacity(0.95))
         }
         .task(id: url.path) {
-            switch kind {
-            case .image:
-                let p = url.path
-                let img: NSImage? = await Task.detached(priority: .userInitiated) {
-                    NSImage(contentsOfFile: p)
-                }.value
-                self.image = img
-            case .video:
-                self.player = AVPlayer(url: url)
-            case .other:
-                break
-            }
+            guard kind == .image else { return }
+            let p = url.path
+            let img: NSImage? = await Task.detached(priority: .userInitiated) {
+                BoundedImage.preview(at: p)
+            }.value
+            self.image = img
+            self.imageFailed = img == nil
         }
+    }
+
+    private var cannotPreview: some View {
+        Text("Cannot preview file").foregroundStyle(.secondary)
+    }
+}
+
+// MARK: - Video player
+
+/// AVKit's own player view, wrapped by hand rather than through SwiftUI's
+/// `VideoPlayer`.
+///
+/// `VideoPlayer` lives in a separate library, `_AVKit_SwiftUI`, that looks AVKit
+/// up at run time and does not load it. Nothing else in the app named an AVKit
+/// class, so the linker dropped the framework as unused and every click on a
+/// video crashed the app. Naming `AVPlayerView` here is what keeps AVKit linked;
+/// the entries in Package.swift and project.yml only ask for it.
+struct MoviePlayerView: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.player = player
+        return view
+    }
+
+    func updateNSView(_ view: AVPlayerView, context: Context) {
+        if view.player !== player { view.player = player }
     }
 }
 
@@ -573,10 +592,29 @@ struct ZoomableImageView: NSViewRepresentable {
     }
 }
 
-// MARK: - Escapable panel
+// MARK: - Preview panel
 
-private final class EscapablePanel: NSPanel {
+/// The window a picture or a film opens in.
+final class MediaPreviewPanel: NSPanel {
+    var player: AVPlayer?
+    var onClose: (() -> Void)?
+
     override func cancelOperation(_ sender: Any?) { close() }
+
+    /// Every way out comes through here: the red button, Escape and the Close
+    /// button. Closing a window only takes it off the screen, and SwiftUI does
+    /// not run `onDisappear` for it, so a film played on with nothing to see.
+    override func close() {
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+        let done = onClose
+        onClose = nil
+        super.close()
+        // Not until this event is over: the owner letting go is what frees the
+        // panel, and we are still inside one of its methods.
+        DispatchQueue.main.async { done?() }
+    }
 }
 
 // MARK: - Thumbnail cache (in-memory, NSCache-backed)
