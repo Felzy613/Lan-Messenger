@@ -498,4 +498,26 @@ final class NetLoggerTests: XCTestCase {
                           "\(channel.logName) should exist after one event per channel")
         }
     }
+
+    /// A crash record is written on the calling thread while the queue is still
+    /// writing earlier lines. Both used to change `headerWritten` unprotected,
+    /// which ended the process with SIGSEGV now and then, in CI and in the one
+    /// moment the app most needs its log.
+    func testCrashRecordsWrittenBesideQueuedLinesAreSafeAndComplete() throws {
+        let rounds = 300
+        for round in 0..<rounds {
+            NetLogger._testResetHeaderFlag()
+            NetLogger.info("App", "queued-\(round)")
+            NetLogger.peer(event: "connected", peer: "10.0.0.1")
+            NetLogger.ui(event: "window_shown", screen: "main")
+            NetLogger.crash(event: "fatal_signal", name: "round-\(round)")
+        }
+        NetLogger._testFlush()
+
+        let crash = try String(contentsOf: NetLogger._testLogURL(for: .crash), encoding: .utf8)
+        let client = try String(contentsOf: NetLogger._testLogURL(for: .app), encoding: .utf8)
+        XCTAssertEqual(crash.components(separatedBy: "fatal_signal").count - 1, rounds)
+        XCTAssertEqual(client.components(separatedBy: "fatal_signal").count - 1, rounds)
+        XCTAssertEqual(client.components(separatedBy: "queued-").count - 1, rounds)
+    }
 }

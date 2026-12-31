@@ -80,12 +80,18 @@ enum NetLogger {
     private static let log = OSLog(subsystem: "com.dave.lanmessenger", category: "net")
     private static let queue = DispatchQueue(label: "com.dave.lanmessenger.logger", qos: .utility)
 
+    // Held around every disk write. `queue` alone is not enough: a crash record is
+    // written on the thread that is dying, at the same moment `queue` may be
+    // writing, and both change `headerWritten`. Recursive, so an exception raised
+    // while logging can still be recorded.
+    private static let diskLock = NSRecursiveLock()
+
     // Tunables — exposed as `static var` so tests can shrink them without
     // touching production behaviour.  Reads happen on `queue` only.
     static var maxBytes: Int = 5 * 1024 * 1024     // 5 MiB active log cap
     static var maxArchives: Int = 4                 // 4 older generations + active
 
-    // Per-channel header state (access on `queue` only).
+    // Per-channel header state (access with `diskLock` held).
     // Using String keys (rawValue) because Dictionary<LogChannel,Bool> would
     // require LogChannel: Hashable which is automatic for enums, but this
     // is explicit and identical to the Windows pattern.
@@ -463,6 +469,8 @@ enum NetLogger {
         os_log("%{public}@", log: log, type: levelToOSType(level), line)
 
         queue.async {
+            diskLock.lock()
+            defer { diskLock.unlock() }
             ensureHeader(channel: channel)
             rotateIfNeeded(channel: channel)
             appendLine(line, channel: channel)
@@ -479,7 +487,11 @@ enum NetLogger {
                                            channel: LogChannel) {
         let line = "[\(timestamp())] \(level.padding(toLength: 5, withPad: " ", startingAt: 0)) \(category): \(message)\n"
         os_log("%{public}@", log: log, type: levelToOSType(level), line)
-        ensureHeader(channel: channel)
+        // Bounded: a dying process must not hang on a write stuck in the queue.
+        // Without the lock the record still goes out, just with no header check.
+        let locked = diskLock.lock(before: Date(timeIntervalSinceNow: 1))
+        defer { if locked { diskLock.unlock() } }
+        if locked { ensureHeader(channel: channel) }
         appendLine(line, channel: channel)
     }
 
@@ -711,6 +723,8 @@ enum NetLogger {
     /// Resets the in-memory header flag for ALL channels.  Tests call this
     /// after manipulating the log directory directly.
     static func _testResetHeaderFlag() {
+        diskLock.lock()
+        defer { diskLock.unlock() }
         for channel in LogChannel.allCases {
             headerWritten[channel.rawValue] = false
         }
