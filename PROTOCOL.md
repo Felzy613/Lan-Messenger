@@ -440,7 +440,15 @@ Starts an encrypted file transfer. Metadata is not encrypted.
 |---|---|---|---|
 | `transfer_id` | string | yes | 32 lowercase hex chars, no dashes |
 | `filename` | string | yes | Receiver sanitizes before writing |
-| `size` | integer | yes | Total plaintext bytes, `0..2 GiB` |
+| `size` | integer | yes | Exact total of plaintext bytes, `0..2 GiB` |
+
+A sender opens the file before it sends `file_start`, and announces the size of
+the file it opened. A folder, a missing or unreadable file, and anything over
+2 GiB (2,147,483,648 bytes) is refused on the sending side: a receiver drops
+such a `file_start` without an answer.
+
+A `file_start` for a transfer that is already arriving on the same address is
+ignored.
 
 Receiver creates:
 
@@ -471,6 +479,9 @@ Chunks do not carry sequence numbers. Receivers must preserve TCP arrival order
 while decrypting and writing. The current macOS app uses a serial dispatch queue;
 the Windows app uses a per-transfer channel with a single reader.
 
+A chunk that would take the total past `size`, does not decrypt, or cannot be
+written ends the transfer. Later chunks are ignored.
+
 ### file_end
 
 Completes a file transfer.
@@ -484,6 +495,22 @@ Completes a file transfer.
   "port": 54232
 }
 ```
+
+The receiver finalizes only when it has written exactly `size` bytes. Otherwise,
+and whenever the connection ends before `file_end`, it deletes the temp file,
+says in the conversation that the file did not arrive, and sends **no**
+`sent_receipt`. That missing receipt is all the sender is told: there is no
+packet for a failed transfer. The failure is shown only when a chunk has proved
+the sender's key by decrypting, or when the connection came from an address that
+key is known at. `file_start` itself is an unauthenticated claim.
+
+After `file_end` the sender half-closes the connection and waits for the
+receiver to close it. Every released version reads to the end of the stream and
+then closes, so this shows that everything was read, though not that it was
+saved. If the connection breaks earlier, the file goes back to the queue and is
+sent again **under a new `transfer_id`**: Windows up to 2.2.5 keeps the temp
+file of an interrupted transfer open, and silently drops a second one of the
+same name.
 
 The receiver closes the temp file and renames it to a deduplicated final path.
 If `photo.jpg` exists, try `photo_1.jpg` through `photo_999.jpg`, then use an
@@ -753,6 +780,9 @@ Rules:
 - `deleted` is optional and defaults to `false` when absent (back-compat with
   older history files). When `true`, `text` and reply preview fields are
   cleared and the UI renders a "this message was deleted" placeholder.
+- `file_error` is an optional string on attachment entries whose file was not
+  sent or did not arrive: the reason, as the bubble shows it. `status` is then
+  `Failed`. Older clients ignore it.
 - `edited` is optional and defaults to `false`; `edited_at` is optional and is
   the Unix timestamp of the most recent edit. Both must decode cleanly when
   absent. `timestamp` continues to hold the original send time, so an edited
@@ -842,7 +872,7 @@ Fields used by one or both platforms:
 | `hidden_conversations` | array of strings | Peer IPs hidden after delete |
 | `archived_conversations` | array of strings | Peer IPs in archive |
 | `pending_messages` | array | Offline text queue |
-| `pending_files` | array | Offline file queue |
+| `pending_files` | array | Outgoing files not sent yet, whether or not the peer is online |
 | `update_server_url` | string | Legacy/custom update source field |
 | `update_repo` | string | GitHub repo used by native update checks |
 | `last_update_check` | number | Unix seconds |
@@ -883,9 +913,16 @@ Pending files:
   "file_path": "/path/to/file",
   "peer_public_key_b64": "base64-public-key",
   "peer_username": "Alice",
-  "timestamp": 1715000000.123
+  "timestamp": 1715000000.123,
+  "transfer_id": "32-hex-id"
 }
 ```
+
+`transfer_id` is optional. It is the id the file will be sent under and the
+`message_id` of its bubble. Entries queued by Windows 2.2.5, macOS 2.2.2 and
+earlier have none and are given one at startup. An entry is removed when the file
+has been sent, can never be sent, or is deleted by the user, not when sending
+starts.
 
 ## Validation Rules
 
@@ -917,6 +954,11 @@ Filename sanitization:
   default to `file`.
 - Windows follows Windows behavior: treat both `/` and `\` as separators, trim
   whitespace, remove null bytes, default to `file`.
+- Windows then makes the name one it can save (`WindowsFileName`): `<>:"/\|?*`
+  and control characters become `_`, trailing dots and spaces are dropped, a
+  reserved device name such as `CON` or `NUL.txt` gets a leading `_`, and the
+  name is cut to 217 characters, keeping its extension. All of these are
+  ordinary names on a Mac. macOS does none of this.
 
 Do not write a sender-supplied path directly to disk.
 
@@ -1061,17 +1103,21 @@ incoming entry whose `read_receipt_sent` flag is false, then persists the flag.
 ### File Send
 
 ```text
-UI -> AppModel -> FileTransferService
-  -> queue per peer
+UI -> AppModel: append the file's bubble (Queued)
+  -> FileTransferService: add to pending_files
+  -> open the file; if that fails: Failed, with the reason, and on to the next
   -> open dedicated TCP connection
   -> file_start
   -> encrypted file_chunk frames
   -> file_end
-  -> append local file bubble on success
+  -> half-close, wait for the peer to close
+  -> remove from pending_files (Sent)
 ```
 
-If the peer is offline, the file path is stored in `pending_files`. The file must
-still exist when retry occurs.
+A file has one bubble and one queue entry from the moment it is chosen. If the
+peer is offline or the connection breaks, both stay and the file is tried again
+when the peer is next seen; one that broke the connection goes behind the peer's
+other files. The path must still exist then.
 
 ### File Receive
 
@@ -1079,9 +1125,15 @@ still exist when retry occurs.
 TCP listener -> PacketValidator -> FileTransferService
   -> file_start creates temp file
   -> chunks decrypt and append in-order off the UI thread
-  -> file_end finalizes temp file
-  -> append incoming file bubble and show notification
+  -> file_end finalizes temp file if exactly `size` bytes were written
+  -> append incoming file bubble, show notification, send sent_receipt
 ```
+
+A received file un-hides a hidden conversation, as a text does. On macOS it is
+marked as quarantined, so Gatekeeper checks it when it is first opened. Temp
+files left by a crash or a quit are removed at startup: only files directly
+inside the inbox, named `{32 lowercase hex}_{name}.part`, that no history entry
+points at.
 
 ### Contact Address Changes
 

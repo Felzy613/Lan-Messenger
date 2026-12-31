@@ -63,7 +63,8 @@ public sealed partial class MessageBubbleControl : UserControl
         // An inbound edit rewrites the body of a row that is already on screen;
         // a full Refresh is what re-renders the text and the "edited" marker.
         else if (e.PropertyName is nameof(MessageRowViewModel.Text)
-                                or nameof(MessageRowViewModel.Edited))
+                                or nameof(MessageRowViewModel.Edited)
+                                or nameof(MessageRowViewModel.FileError))
             Refresh();
     }
 
@@ -133,10 +134,21 @@ public sealed partial class MessageBubbleControl : UserControl
         {
             ShowInExplorerMenu.Visibility = _fileExists ? Visibility.Visible : Visibility.Collapsed;
 
-            if (!_fileExists)
+            if (Row.FileError is { } reason)
+            {
+                // Not sent, or never arrived. The name and the reason rather
+                // than a preview, whether or not there is a file to show.
+                MessageText.Text = $"📎 {Row.Text}";
+                FileMissingText.Text       = reason;
+                FileMissingText.Foreground = Theme.DangerInkBrush;
+                FileMissingText.Visibility = Visibility.Visible;
+                FileActions.Visibility     = _fileExists ? Visibility.Visible : Visibility.Collapsed;
+            }
+            else if (!_fileExists)
             {
                 // Missing file — fall back to the generic file caption + warning.
                 MessageText.Text = $"📎 {Row.Text}";
+                FileMissingText.Text       = "File no longer available";
                 FileMissingText.Visibility = Visibility.Visible;
             }
             else if (_mediaKind == MediaKind.Image)
@@ -382,6 +394,12 @@ public sealed partial class MessageBubbleControl : UserControl
         await RevealInExplorerAsync();
 
     /// <summary>
+    /// Marks a drag that started on a bubble, so the thread can tell it from
+    /// files dragged in from elsewhere.
+    /// </summary>
+    public const string DragFormat = "LanMessenger.BubbleAttachment";
+
+    /// <summary>
     /// Hands the attachment to the drop target as a real file, so Explorer and
     /// Outlook copy the file itself rather than receiving a path string.
     /// </summary>
@@ -402,6 +420,7 @@ public sealed partial class MessageBubbleControl : UserControl
         {
             var file = await Windows.Storage.StorageFile.GetFileFromPathAsync(path);
             args.Data.SetStorageItems(new[] { file });
+            args.Data.SetData(DragFormat, "1");
             args.Data.RequestedOperation = DataPackageOperation.Copy;
         }
         catch (Exception ex)

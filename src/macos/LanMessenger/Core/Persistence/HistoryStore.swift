@@ -38,6 +38,9 @@ struct MessageEntry: Codable, Identifiable {
     // message in the thread; `editedAt` records when the edit happened.
     var edited: Bool
     var editedAt: Double?
+    // Why an attachment was not sent or did not arrive, as its bubble says it.
+    // nil for every other entry; older versions ignore the field.
+    var fileError: String?
 
     enum CodingKeys: String, CodingKey {
         case sender, text, incoming, timestamp, status
@@ -50,6 +53,7 @@ struct MessageEntry: Codable, Identifiable {
         case deleted
         case edited
         case editedAt = "edited_at"
+        case fileError = "file_error"
         // _stableId is intentionally excluded — it is a session-only value, never persisted.
     }
 
@@ -57,7 +61,7 @@ struct MessageEntry: Codable, Identifiable {
          messageId: String?, status: String, readReceiptSent: Bool,
          replyToMessageId: String? = nil, replyToPreview: String? = nil,
          replyToSender: String? = nil, deliveryPath: String? = nil, deleted: Bool = false,
-         edited: Bool = false, editedAt: Double? = nil) {
+         edited: Bool = false, editedAt: Double? = nil, fileError: String? = nil) {
         self.sender = sender
         self.text = text
         self.incoming = incoming
@@ -72,6 +76,7 @@ struct MessageEntry: Codable, Identifiable {
         self.deleted = deleted
         self.edited = edited
         self.editedAt = editedAt
+        self.fileError = fileError
         self._stableId = UUID().uuidString  // generated once; stable for lifetime of this instance
     }
 
@@ -91,6 +96,7 @@ struct MessageEntry: Codable, Identifiable {
         deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted) ?? false
         edited = try c.decodeIfPresent(Bool.self, forKey: .edited) ?? false
         editedAt = try c.decodeIfPresent(Double.self, forKey: .editedAt)
+        fileError = try c.decodeIfPresent(String.self, forKey: .fileError)
         _stableId = UUID().uuidString  // generated once at decode time; stable for the session
     }
 
@@ -294,6 +300,15 @@ final class HistoryStore {
 
     func entries(forPeer peer: String) -> [MessageEntry] {
         history[peer] ?? []
+    }
+
+    /// Applies one of the `FileBubbles` changes to a thread. Caller persists
+    /// via save().
+    @discardableResult
+    func updateFiles(forPeer peer: String, _ change: (inout [MessageEntry]) -> Bool) -> Bool {
+        guard var entries = history[peer], change(&entries) else { return false }
+        history[peer] = entries
+        return true
     }
 
     // Scans every peer bucket, not just one IP. Relay messages are dispatched

@@ -419,6 +419,10 @@ Relevant files:
 
 ### File Transfers Fail
 
+The bubble says why on the side that knows: "Not sent: …" or "Not received: …".
+A sender whose file stays at one tick should ask the receiver, whose app cannot
+report a failure back.
+
 Check:
 
 - file still exists for pending offline files;
@@ -426,7 +430,9 @@ Check:
 - enough disk space;
 - chunks are processing in order;
 - progress events are throttled;
-- receiver finalized `.part` file on `file_end`.
+- receiver finalized `.part` file on `file_end`;
+- `ended at N of M bytes` or `connection ended before file_end` in the
+  receiver's `client.log`.
 
 Relevant files:
 

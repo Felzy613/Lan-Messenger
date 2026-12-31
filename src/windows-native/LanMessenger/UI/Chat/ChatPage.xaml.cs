@@ -22,7 +22,7 @@ public sealed class MessageRowViewModel : INotifyPropertyChanged
     public string  Timestamp { get; init; } = "";
     public bool    IsFile    { get; init; }
     public string  FilePath  { get; init; } = "";
-    public string? MessageId { get; init; }
+    public string? MessageId { get; set; }
     public string? ReplyToMessageId { get; init; }
     public string? ReplyToPreview   { get; init; }
     public string? ReplyToSender    { get; init; }
@@ -82,6 +82,14 @@ public sealed class MessageRowViewModel : INotifyPropertyChanged
         set { if (_edited != value) { _edited = value; PropertyChanged?.Invoke(this, new(nameof(Edited))); } }
     }
 
+    /// Why this file was not sent or did not arrive; null for every other row.
+    private string? _fileError;
+    public string? FileError
+    {
+        get => _fileError;
+        set { if (_fileError != value) { _fileError = value; PropertyChanged?.Invoke(this, new(nameof(FileError))); } }
+    }
+
     private bool _deliveredViaRelay;
     public bool DeliveredViaRelay
     {
@@ -122,6 +130,7 @@ public sealed class MessageRowViewModel : INotifyPropertyChanged
             Incoming  = e.Incoming,
             Timestamp = FormatTimestamp(e.Timestamp),
             Status    = e.Status,
+            FileError = e.FileError,
             IsFile    = isFile,
             FilePath  = path,
             MessageId = e.MessageId,
@@ -211,6 +220,7 @@ public sealed partial class ChatPage : Page
                 _model.PropertyChanged    -= OnModelPropertyChanged;
                 _model.MessageStatusUpdated -= OnMessageStatusUpdated;
                 _model.MessageDeliveryPathUpdated -= OnMessageDeliveryPathUpdated;
+                _model.MessageRenamed -= OnMessageRenamed;
                 Composer.Send             -= OnSend;
                 Composer.TypingChanged    -= OnTyping;
                 Composer.AttachRequested  -= OnAttachRequested;
@@ -224,6 +234,7 @@ public sealed partial class ChatPage : Page
                 _model.PropertyChanged    += OnModelPropertyChanged;
                 _model.MessageStatusUpdated += OnMessageStatusUpdated;
                 _model.MessageDeliveryPathUpdated += OnMessageDeliveryPathUpdated;
+                _model.MessageRenamed += OnMessageRenamed;
                 Composer.Send             += OnSend;
                 Composer.TypingChanged    += OnTyping;
                 Composer.AttachRequested  += OnAttachRequested;
@@ -257,34 +268,18 @@ public sealed partial class ChatPage : Page
     private void OnMessageStatusUpdated(string peer, string msgId, string status)
     {
         if (peer != _boundConversationId) return;
-        var newRank = StatusRank(status);
-        for (var i = 0; i < _rows.Count; i++)
-        {
-            var row = _rows[i];
-            if (row.MessageId == msgId)
-            {
-                row.Status = status;
-            }
-            else if (row.IsFile && !row.Incoming && row.MessageId != msgId && newRank > StatusRank(row.Status))
-            {
-                // Heuristic: promote all outgoing file rows when any message in this
-                // conversation gets a higher-ranked acknowledgement. Covers both legacy
-                // rows (MessageId == null) and new rows where the receiver hasn't yet
-                // sent an individual file receipt (e.g., running an older version).
-                row.Status = status;
-            }
-        }
+        foreach (var row in _rows)
+            if (row.MessageId == msgId) row.Status = status;
     }
 
-    private static int StatusRank(string? status) => status switch
+    // In place: to MergeMessages a new id is a different message, and it would
+    // rebuild the whole thread each time a file is retried.
+    private void OnMessageRenamed(string peer, string oldId, string newId)
     {
-        "Queued"    => 0,
-        "Sending"   => 1,
-        "Sent"      => 2,
-        "Delivered" => 3,
-        "Read"      => 4,
-        _           => -1,
-    };
+        if (peer != _boundConversationId) return;
+        foreach (var row in _rows)
+            if (row.MessageId == oldId) row.MessageId = newId;
+    }
 
     public MessageEntry? ReplyTarget { get; private set; }
     /// Non-null while the composer is editing an already-sent message instead
@@ -621,6 +616,7 @@ public sealed partial class ChatPage : Page
                 _rows[i].Status = MapStatus(entries[i].Status);
                 _rows[i].Text   = MessageRowViewModel.FormatText(entries[i]);
                 _rows[i].Edited = entries[i].Edited;
+                _rows[i].FileError = entries[i].FileError;
             }
 
             // Append new ones.
@@ -947,6 +943,9 @@ public sealed partial class ChatPage : Page
         NoteDragSession(e);
         if (_model?.SelectedConversationId is null || !CanReachPeer) return;
         if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        // One of this thread's own bubbles, let go where it came from. That is
+        // a drag the user thought better of, not a request to send it again.
+        if (e.DataView.Contains(MessageBubbleControl.DragFormat)) return;
 
         e.AcceptedOperation = DataPackageOperation.Copy;
         // Suppress the shell's own "Copy to ..." caption, which names the app
@@ -1015,6 +1014,7 @@ public sealed partial class ChatPage : Page
     {
         EndDragSession();
         if (_model?.SelectedConversationId is null) return;
+        if (e.DataView.Contains(MessageBubbleControl.DragFormat)) return;
         if (!e.DataView.Contains(StandardDataFormats.StorageItems))
         {
             LanLogger.Warn("Attachment", $"drop carried no files; formats=[{FormatsOf(e)}]");

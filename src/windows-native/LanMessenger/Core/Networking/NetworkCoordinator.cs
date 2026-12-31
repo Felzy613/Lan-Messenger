@@ -260,6 +260,7 @@ public sealed class NetworkCoordinator : IDisposable
         // then owns it for the rest of its life. Disposing it here as well would
         // pull the socket out from under a live session.
         bool detached = false;
+        var fileTransfers = new List<string>();
         try
         {
             try
@@ -311,6 +312,7 @@ public sealed class NetworkCoordinator : IDisposable
                         return;
                     }
 
+                    if (pkt is ValidatedFileStart start) fileTransfers.Add(start.Packet.TransferId);
                     _dispatcherQueue?.TryEnqueue(() => PacketReceived?.Invoke(pkt));
                 }
             }
@@ -319,6 +321,12 @@ public sealed class NetworkCoordinator : IDisposable
         finally
         {
             if (!detached) client.Dispose();
+            // However the loop ended: closed, reset, timed out or unreadable.
+            // Queued behind the packets above, so a file that did arrive whole
+            // is finished by the time this is looked at.
+            if (fileTransfers.Count > 0)
+                _dispatcherQueue?.TryEnqueue(() =>
+                    Services.FileTransferService.Shared.ConnectionEnded(fromIP, fileTransfers));
         }
     }
 }

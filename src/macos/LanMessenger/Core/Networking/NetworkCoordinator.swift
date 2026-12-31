@@ -196,12 +196,15 @@ final class NetworkCoordinator: NSObject {
         runAcceptLoop()
     }
 
-    private static func createListenerSocket(port: UInt16) -> Int32? {
+    static func createListenerSocket(port: UInt16) -> Int32? {
         let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else {
             NetLogger.error("Net", "listener socket() failed: \(String(cString: strerror(errno)))")
             return nil
         }
+
+        // Every connection accepted on this socket inherits it.
+        SocketOptions.suppressSigpipe(fd)
 
         var enable: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enable, socklen_t(MemoryLayout<Int32>.size))
@@ -266,7 +269,8 @@ final class NetworkCoordinator: NSObject {
         }
     }
 
-    private func handleInbound(socket: Int32, fromIP: String) {
+    // Not private so that a test can hand it one end of a socket pair.
+    func handleInbound(socket: Int32, fromIP: String) {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             // Ownership of this descriptor is single-owner but no longer
             // unconditional: a `media_attach` hands it to the media subsystem,
@@ -281,6 +285,8 @@ final class NetworkCoordinator: NSObject {
             // timeout would tear it down mid-stream.
             var tv = timeval(tv_sec: 30, tv_usec: 0)
             setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            var fileTransfers: [String] = []
 
             while true {
                 guard let frameData = Self.recvFrame(socket: socket) else { break }
@@ -305,10 +311,20 @@ final class NetworkCoordinator: NSObject {
                         // descriptor again either way.
                         return
                     }
+                    if case .fileStart(let start, _) = pkt { fileTransfers.append(start.transferId) }
                     DispatchQueue.main.async { [weak self] in
                         guard let self else { return }
                         self.delegate?.coordinator(self, didReceivePacket: pkt)
                     }
+                }
+            }
+
+            // However the loop ended: closed, reset, timed out or unreadable.
+            // Queued behind the packets above, so a file that did arrive whole
+            // is finished by the time this is looked at.
+            if !fileTransfers.isEmpty {
+                DispatchQueue.main.async {
+                    FileTransferService.shared.connectionEnded(from: fromIP, transferIds: fileTransfers)
                 }
             }
         }
@@ -344,6 +360,7 @@ final class NetworkCoordinator: NSObject {
     private func openSocket(ip: String, port: Int) -> Int32? {
         let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else { return nil }
+        SocketOptions.suppressSigpipe(fd)
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = UInt16(port).bigEndian

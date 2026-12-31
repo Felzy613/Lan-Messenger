@@ -145,7 +145,16 @@ enum AttachmentPasteboard {
     // MARK: - Drag and drop
 
     /// The pasteboard/UTI types a chat thread accepts as a drop.
-    static let dropTypes: [UTType] = [.fileURL]
+    static let dropTypes: [UTType] = [.fileURL, bubbleAttachment]
+
+    /// Marks a drag that started on one of our own bubbles. Letting go of it
+    /// over the thread it came from, which is where a drag that was thought
+    /// better of ends, is not a request to send the file again.
+    static let bubbleAttachment = UTType(exportedAs: "com.dave.lanmessenger.bubble-attachment")
+
+    static func isFromBubble(_ providers: [NSItemProvider]) -> Bool {
+        providers.contains { $0.hasItemConformingToTypeIdentifier(bubbleAttachment.identifier) }
+    }
 
     /// Resolves dropped item providers to local file paths. Providers hand
     /// their data back asynchronously and out of order, so the results are
@@ -191,6 +200,11 @@ enum AttachmentPasteboard {
         guard FileManager.default.fileExists(atPath: path) else { return nil }
         let provider = NSItemProvider(contentsOf: url)
         provider?.suggestedName = url.lastPathComponent
+        provider?.registerDataRepresentation(forTypeIdentifier: bubbleAttachment.identifier,
+                                             visibility: .all) { completion in
+            completion(Data(), nil)
+            return nil
+        }
         return provider
     }
 }

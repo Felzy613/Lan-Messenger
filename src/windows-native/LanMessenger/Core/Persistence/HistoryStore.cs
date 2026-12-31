@@ -28,6 +28,9 @@ public sealed class MessageEntry
     // message in the thread; EditedAt records when the edit happened.
     [JsonPropertyName("edited")]            public bool   Edited           { get; set; }
     [JsonPropertyName("edited_at")]         public double? EditedAt        { get; set; }
+    // Why an attachment was not sent or did not arrive, as its bubble says it.
+    // null for every other entry; older versions ignore the field.
+    [JsonPropertyName("file_error")]        public string? FileError       { get; set; }
 
     // Identity comparison used by deletion/removal — prefer MessageId when both
     // entries have one, otherwise fall back to timestamp+sender+text+direction.

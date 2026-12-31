@@ -42,5 +42,19 @@
     <array>
         <string>_lan-messenger._tcp</string>
     </array>
+    <!-- Marks a drag that began on one of our own bubbles (AttachmentPasteboard) -->
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.dave.lanmessenger.bubble-attachment</string>
+            <key>UTTypeDescription</key>
+            <string>LAN Messenger attachment</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.data</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>

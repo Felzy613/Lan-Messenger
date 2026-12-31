@@ -381,11 +381,13 @@ distinct states so the rank-aware logic can reason about them.
 The store tracks:
 
 - in-progress incoming transfers by `(sender IP, transfer_id)`;
-- per-peer outgoing file queues;
+- the outgoing file queue, which *is* `pending_files` in the config: there is no
+  copy in memory that a quit could lose;
 - active outgoing peer set.
 
 Incoming transfers write to `.part` files until `file_end`, then rename to a
-deduplicated final path.
+deduplicated final path. Any failure deletes the `.part` file, and what a crash
+leaves behind is removed at the next start.
 
 ## Messaging Service
 
@@ -505,7 +507,30 @@ Windows:
 - outgoing I/O runs in background tasks;
 - progress callbacks are throttled to roughly 12 Hz.
 
-A failed outgoing file remains queued and is retried when the peer reconnects.
+Both sides aim for one outcome per file: delivered whole, or reported as failed,
+without affecting any other file.
+
+- **One bubble.** `AppModel.sendFile` / `SendFile` appends it when the file is
+  chosen, under the `transfer_id` the file will be sent with. `FileBubbles` holds
+  the only changes a transfer may make to it. It cannot use `MessageStatus`,
+  whose ranking refuses to put `Failed` over `Queued`.
+- **Unsendable or unreachable.** A file that can never be sent (missing, a
+  folder, over 2 GiB, locked) is taken off the queue and marked `Failed` with its
+  reason, and the next one goes. One whose connection failed stays queued.
+- **Sent** means that the peer read all of it and closed the connection.
+  **Delivered** comes only from that file's own `sent_receipt`. Nothing else may
+  promote a file bubble: a later message being delivered says nothing about it.
+- **Received whole or not at all.** A transfer ends at its first error; see
+  PROTOCOL.md → `file_end`. `NetworkCoordinator` tells the service when a
+  connection that carried a `file_start` ends, which is how a lost sender is
+  noticed.
+
+What a sender cannot learn: that a receiver rejected or could not save a file.
+No packet says so, and older versions would not send one. Such a file stays at
+`Sent`, one tick, and never becomes `Delivered`. The same can happen to a file
+that went nowhere, if something on the sending computer answers TCP connections
+itself: on the Windows test PC a connection to a port nobody listens on is
+accepted at once and closed cleanly two seconds later.
 
 ## AppModel
 
@@ -856,7 +881,10 @@ identically no matter how the file arrived:
   compose window, or any other app. macOS uses `.onDrag` with
   `NSItemProvider(contentsOf:)`; Windows sets `Border.CanDrag` and fills the data
   package with a `StorageFile` under a `DragStarting` deferral. Both hand over a
-  real file rather than a path string.
+  real file rather than a path string, plus a private marker type
+  (`AttachmentPasteboard.bubbleAttachment` / `MessageBubbleControl.DragFormat`)
+  by which our own drop targets refuse a bubble dropped back into the app: that
+  would send the file again.
 
 A pasted bitmap has no file of its own, so it is written to the configured
 screenshot folder (`screenshot_dir`, default
@@ -1217,7 +1245,8 @@ CI diagnostics:
 | Peers do not appear | UDP discovery/interface selection/firewall | `client.log`, adapter list, UDP 54231 allowed |
 | Message stays at one check | decrypt failure, receipt send failure, TCP close race | sender/receiver `client.log`, `sent_receipt`, key mismatch |
 | File transfer freezes UI | progress spam or main-thread file I/O | progress throttling, chunk queues |
-| Received file missing | inbox permission, temp rename failure | `FileTransferStore`, inbox path, disk space |
+| Received file missing | inbox permission, temp rename failure | the reason on its bubble, `FileTransferStore`, inbox path, disk space |
+| File stays at one tick | the receiver rejected it or could not save it, and cannot say so | the receiver's own bubble and `client.log` |
 | History disappears after key import | wrong local private key | migration choice, secure store, `history.enc` |
 | Windows startup crash on clean machine | VC++ runtime/libsodium/PRI resources | app-local DLLs, Inno redist, `.pri` publish target |
 | macOS app launches with generic icon | asset catalog or AppIcon.icns issue | `generate_icon.py`, `validate-bundle.sh` |

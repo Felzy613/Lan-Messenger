@@ -487,9 +487,15 @@ Preserve these contracts:
 - `file_start` -> ordered encrypted chunks -> `file_end`;
 - 64 KiB plaintext chunks;
 - `transfer_id` as AAD;
-- temp `.part` file until finalization;
+- temp `.part` file until finalization, and only on exactly `size` bytes;
+- no `sent_receipt` for a file that was not saved;
+- the queue entry stays until the file is sent or can never be;
+- a retry uses a new `transfer_id` once any byte has gone out;
 - dedup final filenames;
 - progress throttling.
+
+`FileTransferServiceTests` on each platform runs both directions against a real
+loopback socket, with keys made by the test.
 
 ## Update/Release Change Workflow
 

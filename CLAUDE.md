@@ -1025,6 +1025,22 @@ Use the smallest sufficient set for the change:
   identical. Paste precedence is files → bitmap-without-text → text; treating a
   bitmap that arrives alongside text as an attachment breaks ordinary text
   pasting from browsers, Word, and Outlook.
+- Do not open or accept a TCP socket on macOS without
+  `SocketOptions.suppressSigpipe`. Writing to a peer that has just gone away
+  raises SIGPIPE, whose default action ends the process: no exception, no crash
+  report, and the app simply disappears because somebody else closed a laptop.
+  Accepted sockets inherit it from the listener. Covered by
+  `SocketOptionsTests`.
+- Do not send an interrupted file again under the same `transfer_id`. Windows up
+  to 2.2.5 keeps the temp file of a dropped transfer open until it restarts,
+  cannot create a second one of that name, and drops the retry in silence while
+  the sender shows Sent. `FileTransferService` gives it a new id, and its bubble
+  follows (`FileBubbles.rename`/`Rename`).
+- Do not infer a file's status from anything but its own transfer and its own
+  receipt. Both apps used to promote every outgoing file in a thread when a later
+  message was delivered, so a file the peer had rejected showed Delivered or
+  Read. A receiver sends no receipt for a file it could not save, and that
+  missing receipt is the only sign the sender gets.
 - Do not write generated attachments (screenshots, pasted images) to the system
   temp directory. History stores absolute paths, and temp is swept between
   reboots, so the bubble becomes "File no longer available" the next day.
