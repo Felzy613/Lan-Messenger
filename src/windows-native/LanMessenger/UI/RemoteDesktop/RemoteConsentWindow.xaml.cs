@@ -27,7 +27,7 @@ namespace LanMessenger.UI.RemoteDesktop;
 //    declines, the close button declines, and the countdown declines with the
 //    `timeout` token PROTOCOL.md already reserves.
 
-public sealed partial class RemoteConsentWindow : Window
+public sealed partial class RemoteConsentWindow : Window, IRemotePrompt
 {
     /// How long a prompt waits before declining on the user's behalf.
     ///

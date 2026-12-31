@@ -45,6 +45,9 @@ final class VideoSendPipeline {
     private var encoder: H264Encoder?
     private var dimensions: H264VideoDimensions
     private var keyframePending = true
+    /// Repairs the picture after a dropped frame, without letting a congested
+    /// link turn into a stream of keyframes.
+    private var dropRepair = KeyframeRequestLimiter()
     private var statistics = Statistics()
 
     /// - Parameter submit: normally `MediaSession.submit`. Injected so the whole
@@ -85,7 +88,8 @@ final class VideoSendPipeline {
     func encode(pixelBuffer: CVPixelBuffer, captureUs: UInt64) {
         lock.lock()
         let encoder = self.encoder
-        let force = keyframePending
+        let repair = dropRepair.takeDue(at: Self.now())
+        let force = keyframePending || repair
         keyframePending = false
         lock.unlock()
 
@@ -150,6 +154,8 @@ final class VideoSendPipeline {
 
     // MARK: - Output
 
+    private static func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+
     private func makeEncoder(_ size: H264VideoDimensions) throws -> H264Encoder {
         let encoder = try H264Encoder(configuration: H264EncoderConfiguration(
             width: size.width, height: size.height,
@@ -192,7 +198,11 @@ final class VideoSendPipeline {
             // The scheduler drops the queued frame, never the one already being
             // fragmented. If the dropped one was a keyframe the viewer is still
             // waiting on an IDR, so ask the encoder for another.
+            // Any other frame was still something later ones are predicted from,
+            // and the viewer cannot tell that it is missing: nothing on its side
+            // ever asks, and the smear stays until the next scheduled IDR.
             if wasKeyframe { keyframePending = true }
+            else if !frame.isKeyframe { _ = dropRepair.request(at: Self.now()) }
         case .overflow:
             statistics.framesDropped += 1
         }

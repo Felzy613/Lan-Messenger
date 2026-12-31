@@ -177,6 +177,9 @@ public sealed class ColorConverter : IDisposable
             // One failure is enough to stop trying. A per-frame exception on a
             // 30 fps path costs more than the conversion it is failing at.
             _gpuPathUnavailable = true;
+            // This one is NV12. The CPU path makes its own, in BGRA.
+            _staging?.Dispose();
+            _staging = null;
             LanLogger.Remote("error", reason: $"VideoProcessorBlt failed ({ex.Message}); CPU fallback");
             return ConvertOnCpu(bgra, out stride);
         }
@@ -189,8 +192,8 @@ public sealed class ColorConverter : IDisposable
     /// The process reached 32GB of private commit in ten minutes and starved the
     /// machine badly enough to crash unrelated builds.
     ///
-    /// Safe because CapturedFrame.Nv12 is consumed by the encoder inside the
-    /// same capture-loop iteration that produced it.
+    /// Safe because the encoder copies CapturedFrame.Nv12 before it returns, and
+    /// the capture loop only ever offers the frame converted last.
     private byte[] _frameBuffer = [];
 
     private byte[] Rent(int length)

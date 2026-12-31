@@ -76,3 +76,33 @@ public static class RemoteInputGeometry
         return (int)Math.Min(Math.Max(lines, -MaxScrollLines), MaxScrollLines);
     }
 }
+
+/// <summary>Turns fractional scroll deltas into whole notches without losing the fractions.</summary>
+/// <remarks>
+/// A trackpad moved slowly sends a tenth of a line at a time. Truncating each
+/// event on its own makes every one of them zero, so slow scrolling did nothing
+/// at all. What is left over is carried to the next event instead.
+///
+/// One per axis. Mirror of RemoteScrollAccumulator in RemoteInputGeometry.swift.
+/// </remarks>
+public sealed class RemoteScrollAccumulator
+{
+    private double _remainder;
+
+    /// <summary>The whole lines to scroll now, capped like ClampScroll.</summary>
+    public int Add(double lines)
+    {
+        if (!double.IsFinite(lines)) return 0;
+        // Turning round starts afresh: a leftover from the other direction would
+        // swallow the first of the new one.
+        if (lines * _remainder < 0) _remainder = 0;
+
+        const double limit = RemoteInputGeometry.MaxScrollLines;
+        double total = _remainder + Math.Clamp(lines, -limit, limit);
+        double whole = Math.Truncate(total);
+        _remainder = total - whole;
+        return RemoteInputGeometry.ClampScroll(whole);
+    }
+
+    public void Reset() => _remainder = 0;
+}

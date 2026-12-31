@@ -955,7 +955,9 @@ mirror: an async Media Foundation MFT driven from its own
 `IMFMediaEventGenerator` event pump (a hardware MFT refuses `ProcessInput`
 outside that protocol with `E_UNEXPECTED`), `DesktopDuplicator.cs` for DXGI
 Desktop Duplication capture, `ColorConverter.cs` for BGRA↔NV12, and
-`CaptureTargetSelector.cs` for GPU/output/encoder selection as a pure function
+`CapturePacing.cs` for when the capture loop converts a picture and how it
+retries a desktop it has lost, `CaptureTargetSelector.cs` for
+GPU/output/encoder selection as a pure function
 of enumerated topology, so the nine machine shapes nobody here owns (Optimus
 laptops, AMD boxes, Windows N SKUs with no H.264 MFT, headless machines) are
 covered by tests rather than hardware. `ICodecAPI` — the one interface Vortice
@@ -988,10 +990,12 @@ since `CGEvent.post` fails silently without it.
 (Windows) turn the viewer's own mouse and keyboard into wire records,
 normalized against the **video rectangle** rather than the window — the
 picture is aspect-fitted and letterboxed, and a click in a letterbox bar
-returns nothing rather than clamping to an edge. Both sides lift held keys on
-focus loss, so a key released outside the window is not lost, and both
-consult `RemoteKillSwitch.reserved`/`RemoteSessionStop` to make sure the
-host's own escape hatch can never ride the wire.
+returns nothing rather than clamping to an edge. The release of a button that
+did go down is the exception: it is always sent. `RemoteHeldInput.{swift,cs}`
+keeps what the host has been told is down, and both sides lift all of it, keys
+and buttons, on focus loss, revoke and close. Both consult
+`RemoteKillSwitch.reserved`/`RemoteSessionStop` to make sure the host's own
+escape hatch can never ride the wire.
 
 ### Consent and session lifecycle
 

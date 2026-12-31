@@ -112,6 +112,19 @@ struct RemoteHostState: Codable, Equatable {
     /// Whether anything is worth saying. All-false is the ordinary state and
     /// must not produce a banner.
     var isNotable: Bool { secureDesktop || elevatedFocus || locked }
+
+    /// What the viewer is told, or nil when there is nothing to say. The same
+    /// words as the Windows viewer's `ShowHostState`.
+    var viewerNotice: String? {
+        if secureDesktop {
+            return "The other machine is showing a Windows security screen, which cannot be shared."
+        }
+        if locked { return "The other machine is locked." }
+        if elevatedFocus {
+            return "An administrator window has focus. Keyboard and mouse will not reach it."
+        }
+        return nil
+    }
 }
 
 /// What the stats sub-channel carries. Sent by both sides; each reports what it

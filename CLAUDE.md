@@ -619,6 +619,11 @@ Use the smallest sufficient set for the change:
   real origin (`DesktopDuplicator.OriginX/OriginY`, never an assumed zero), then
   scale that against `SM_XVIRTUALSCREEN`/`SM_CXVIRTUALSCREEN`. Covered by
   `AbsoluteCoordinatesSpanTheVirtualDesktopNotTheSharedDisplay`.
+- Do not map remote input on a Mac with the capture's size. Capture is in pixels,
+  possibly scaled down, and `CGEvent` takes points in the global space, so on a
+  Retina display every click landed at twice its distance from the corner. Use
+  `CGDisplayBounds` of the display being captured, read at each event because it
+  moves, with its origin because it need not be the main one.
 - Do not carry a `RemoteGrantState` from one session into the next. It is
   deliberately one-way — "a session that has ended stays ended" — and the macOS
   `RemoteDesktopSession` is a long-lived singleton, so reusing the value left
@@ -653,6 +658,18 @@ Use the smallest sufficient set for the change:
   and every teardown path calls it first, before capture stops. The viewer side
   lifts held keys too, when focus leaves and when capture stops: releasing a key
   outside the window means the key-up is never seen and so never sent.
+- Do not drop a mouse-button release because the pointer has left the picture.
+  Only a *press* in the letterbox bars means nothing. The release belongs to a
+  button that is already down on the host, and ignoring it left every drag that
+  ended outside the video still dragging. `RemoteHeldInput` on both platforms
+  knows which presses were sent. And do not count on `resignFirstResponder` for
+  Cmd+Tab: the window stops being key but the view stays its first responder, so
+  the macOS viewer also watches `didResignKey` and `didResignActive`. Covered by
+  `RemoteHeldInputTests` and `RemoteInputCaptureTests`.
+- Do not change a scroll sign on one side to fix a direction. The wire says
+  `dy > 0` is up and `dx > 0` is left, which is what every released viewer sends;
+  a host converts to its own system. Windows agrees vertically and is opposite
+  horizontally. PROTOCOL.md → Scroll Direction has all four pairs.
 - Do not register the remote-desktop kill shortcut through an `NSEvent` global
   monitor. That route needs the Accessibility grant, and the shortcut exists to
   work when things have gone wrong — including a grant that was never given or
@@ -683,6 +700,10 @@ Use the smallest sufficient set for the change:
   contribution to latency; the places that genuinely queue keep
   `protocolCapacity`. The five places and what bounds each are tabulated in
   PROTOCOL.md.
+- Do not wait for a broadcast in a message-only window. `HWND_MESSAGE` windows
+  receive none, so `RemoteSessionGuard`'s `WM_POWERBROADCAST` case had never run
+  and a sleeping host did not end its session. `RegisterSuspendResumeNotification`
+  delivers it to the window by handle.
 - Do not root a Win32 window procedure for a shorter lifetime than the window
   class. A class registered by a process stays registered until the process
   exits, so the second session's `RegisterClassExW` answers
@@ -775,6 +796,26 @@ Use the smallest sufficient set for the change:
   deliberately — one line below a log entry that already said `peer ended`.
   `RemoteStopReason.forChannelClose`/`ForChannelClose` takes the fault and the
   caller's fallback, on both platforms.
+- Do not hand a session a new channel before checking that it is free, and do
+  not let a consent prompt's answer apply to "the current session". A second
+  viewer used to replace the live transport and only then be refused, which left
+  the first viewer's socket open, still able to send input, with nothing
+  referring to it. An old control prompt gave the keyboard to whoever was
+  connected by then. Both platforms refuse first, close what they refuse, ignore
+  frames from any channel but the current one, and match a prompt's session id.
+  Covered by `RemoteDesktopSessionTests` and `RemoteDesktopControllerTests`.
+- Do not discard a captured frame because its slot has not come. Capture is
+  change-driven, so the last change before the screen goes still is the one that
+  is never repeated: drop it and the viewer looks at the picture before it for
+  as long as nothing moves. `FramePacer` keeps it and sends it when it is due. An
+  encoder that has no room must say so for the same reason (`Encode` returns
+  false).
+- Do not treat every lost `IDXGIOutputDuplication` alike, or retry one in a
+  tight loop. It is lost at every UAC prompt, lock and mode change, and cannot be
+  made again until that is over; one failed attempt used to leave the loop
+  spinning on null, taking a core and writing the log. `CaptureRecovery` spaces
+  the attempts and gives up after a limit, and the size is read again afterwards,
+  because a mode change is one of the causes.
 - Do not treat an absence of captured frames as a fault. `SCStream` and DXGI
   Desktop Duplication are both change-driven: a screen with nothing moving on it
   delivers no frames at all, indefinitely, and that is correct. A watchdog,

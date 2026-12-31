@@ -138,7 +138,9 @@ final class MediaSession {
         onClosed?(reason)
     }
 
-    private var isRunning: Bool {
+    /// Whether the channel is still up. False before `start` and for good once
+    /// either side has closed it.
+    var isRunning: Bool {
         stateLock.lock(); defer { stateLock.unlock() }
         return running
     }

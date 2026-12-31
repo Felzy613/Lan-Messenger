@@ -63,3 +63,33 @@ An SSH logon has no attached desktop, so Desktop Duplication, `SendInput`, and
 launching the WinUI app all need someone at the physical keyboard. Do not
 substitute Microsoft RDP — it creates a virtual session with its own display
 driver, so you would be measuring RDP rather than the machine.
+
+## 2026-12-30 — eighteen defects found by reading the shipped code
+
+**Report.** A review of the code, not a user. The list and its state are in
+docs/REMOTE_DESKTOP.md → "Fixed 2026-12-30".
+
+**Cause.** Three patterns account for most of them.
+
+- *State was changed before it was checked.* The Mac adopted a second viewer's
+  channel and then refused it. The Windows controller closed windows and left the
+  channel.
+- *"The current session" instead of a particular one.* Prompts, frames and close
+  handlers acted on whatever was live when they ran.
+- *Something said once and lost.* The last frame before a still screen, a keyframe
+  request nobody sent, a button release outside the picture, a scroll of a third
+  of a line.
+
+**Fix.** The decisions moved out of the platform code into small types with no
+screen, socket or clock in them (`RemoteHeldInput`, `KeyframeRequestLimiter`,
+`FramePacer`, `CaptureRecovery`), and `RemoteDesktopFakes.cs` runs whole Windows
+sessions in memory.
+
+**How to apply.** A frozen, garbled or stale picture: look in the host's
+`remote.log` for `capture_lost`, `capture_recovered` and `host_state` first. When
+one side "does nothing", check that the message was sent before looking at how it
+was received. The Windows test PC accepts every TCP connection, even to a closed
+port, so a test there cannot use one as an unreachable machine.
+
+**Not checked.** No real session has run since. The steps are in
+docs/REMOTE_DESKTOP.md → Verification → "The 2026-12-30 fixes".

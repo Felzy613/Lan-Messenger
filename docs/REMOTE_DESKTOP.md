@@ -10,7 +10,7 @@ protocol spec wins and this file is stale.
 
 - **Shipped:** v2.0.0, both platforms, 2026-09-22. Merged to `main` via
   [PR #39](https://github.com/Felzy613/Lan-Messenger/pull/39).
-- **Last updated:** 2026-09-22.
+- **Last updated:** 2026-12-30.
 
 Everything below the [status table](#status-at-a-glance) was written while the
 feature was being built, workstream by workstream, and most of it is kept in
@@ -82,10 +82,10 @@ Test counts on this branch, both suites green:
 
 - Windows GPU/encoder selection covers **nine machine topologies**, only one of
   which we own
-- macOS **513 passing**, 11 skipped (all generators or hardware-gated: the
-  H.264 fixture emitter, the control-vector emitter, the UI renderers, and the
-  live capture check)
-- Windows **414 passing**, run on real hardware 2026-09-23 from a freshly built
+- macOS **598 run, 0 failures** on 2026-12-30. The skipped ones are generators or
+  hardware-gated: the H.264 fixture emitter, the control-vector emitter, the UI
+  renderers, and the live capture check
+- Windows **520 passing**, run on real hardware 2026-12-30 from a freshly built
   binary, with the app project compiling — which is what validates the XAML
 
 Of those, the remote-desktop tests are:
@@ -97,7 +97,7 @@ Of those, the remote-desktop tests are:
 | `H264BitstreamTests` | — (folded into the codec suites) | 21 |
 | `SampleBufferVideoPresenterTests` | 3 | — |
 | `ScreenCaptureSourceTests` | 18 | — (`CaptureTargetSelectorTests`, 14) |
-| `VideoPipelineEndToEndTests` | 5 | — |
+| `VideoPipelineEndToEndTests` | 6 | — |
 | `ProtocolCapabilityTests` | 10 | 10 |
 | `PeerKeyTrustTests` | 9 | — (folded into the policy suite) |
 | `RemoteDesktopPolicyTests` | 23 | 26 |
@@ -105,10 +105,18 @@ Of those, the remote-desktop tests are:
 | `RemoteHostIndicatorTests` | 13 | — |
 | `RemoteSessionStopTests` | 12 | — (folded into `RemoteSessionShapeTests`) |
 | `RemoteAuditTests` | 16 | 9 (the record's encoding and wording stay in `RemoteSessionShapeTests`) |
-| `RemoteDesktopSessionTests` | 10 | — |
-| `RemoteInviteCoordinatorTests` | 16 | 18 |
+| `RemoteDesktopSessionTests` | 17 | 16 |
+| `RemoteDesktopControllerTests` | — (`AppModel` does this part, untested) | 16 |
+| `CapturePacingTests` | — | 8 |
+| `RemoteSessionGuardTests` | — | 1 |
+| `RemoteInviteCoordinatorTests` | 27 | 29 |
 | `RemoteInputRecordTests` | 14 | 17 |
-| `RemoteInputGeometryTests` | 8 | 11 |
+| `RemoteInputGeometryTests` | 11 | 14 |
+| `RemoteInputInjectorTests` | 7 | 7 |
+| `RemoteHeldInputTests` | 7 | 6 |
+| `RemoteInputCaptureTests` | 4 | — |
+| `KeyframeRequestLimiterTests` | 3 | 3 |
+| `RemoteChannelConnectorTests` | 5 | 4 |
 | `HidKeyMapTests` | 9 | 12 |
 | `MediaControlMessageTests` | 11 | 11 |
 | `RemoteDesktopQueueTests` | 4 | 4 |
@@ -340,6 +348,47 @@ testing and each now has a rule in `CLAUDE.md`:
    shared nothing.
 4. **The Windows audit record serialized its own derived properties**, so the
    two platforms wrote different bytes for the same record.
+
+### Fixed 2026-12-30, tested only without a second machine
+
+A review of the shipped code found the defects below. All are fixed, and the
+logic is covered by both suites against a fake screen, encoder, window and
+connection. **None of it has been through a real session yet**: the steps are in
+[Verification](#verification), under "The 2026-12-30 fixes".
+
+| What went wrong | Platform | Fix |
+|---|---|---|
+| Accepting a second viewer took the transport away from the live session, and the first viewer's input was still acted on | macOS host | Refused before anything is touched, and its connection closed. A frame from any channel but the current one is ignored |
+| Control prompts stacked up, and an old one could give control to whoever was connected now | both | One prompt per session, tied to its id, closed when the session ends |
+| After a UAC prompt or a mode change, capture could be lost for good while the loop used a whole core and filled `remote.log` | Windows host | `CaptureRecovery`: retries at 0, 100, 250, 500 and 1000 ms, one log line per incident, `host_state` to the viewer. Ends after 20 s, or 3 minutes behind the secure desktop |
+| A capture or encoder fault closed the windows and left the channel open, so the next invite was `busy` | Windows host | One `End` for every way out |
+| A resolution change garbled the picture and misplaced the clicks | Windows host | The encoder is rebuilt, `video_config` sent again, and input mapped to the new size |
+| Keys and buttons stayed down on the host | both | `RemoteHeldInput` on the viewer. The host lifts keys **and** buttons on revoke and at every end |
+| Clicks landed in the wrong place on Retina and scaled displays | macOS host | Mapped to the display's bounds in points, origin included, read fresh |
+| Capture went on with nobody watching if the viewer left while it was starting | both | The channel is checked again before capture starts |
+| A damaged picture stayed damaged | both | Viewers send `keyframe_request`, hosts repair a dropped frame, both at most once a second |
+| The Windows viewer never pinged, so its latency was never absolute | Windows viewer | Its control channel is connected now |
+| "Stop Control" did not tell the viewer | macOS host | Sends `control_revoke` |
+| Scrolling was reversed, and slow scrolling did nothing | Windows host / both | Signs settled in [PROTOCOL.md → Scroll Direction](../PROTOCOL.md#scroll-direction), fractions carried over |
+| The last change before the screen went still could be missing | Windows host | `FramePacer` keeps it and sends it when its slot comes |
+| Row padding was passed to an encoder that was not told about it | Windows host | Copied row by row, with no allocation per frame |
+| The app froze while connecting to a machine that had vanished | both | `RemoteChannelConnector`, off the UI thread, six seconds |
+| Allow without Screen Recording permission did nothing visible | macOS host | Says so, and ends the session at the other end |
+| An invite prompt outlived the invite | both | `remote_end` from the inviter closes it |
+| Sleep did not end a session | Windows host | `RegisterSuspendResumeNotification`: a message-only window gets no broadcasts |
+
+Still open:
+
+- A macOS host never sends `video_config`, though the protocol requires it. The
+  viewers here manage because the picture size is in the H.264 stream.
+- A macOS host sends a requested keyframe with the next change on screen. On a
+  still screen that can be a while. Keeping the last picture would hold one of
+  ScreenCaptureKit's three buffers for as long as the screen is still.
+- Injected double-clicks on a Mac do not set the click count, so an app that
+  reads it sees two single clicks.
+- Windows 2.2.5 and earlier keep their half of these defects: as a host they
+  scroll backwards and leave buttons down, as a viewer they never ask for a
+  keyframe.
 
 ### Not yet proven
 
@@ -1150,6 +1199,54 @@ the correct result and proves nothing either way.
 6. Latency: glass-to-glass measurement mode, wired and over Wi-Fi.
 7. Consent: a non-contact cannot invite; `off` is the default on a fresh install;
    the fingerprint warning fires on a changed key.
+
+**The 2026-12-30 fixes, needs two real machines.** Steps marked † are worth doing
+again with a released version (macOS 2.2.2, Windows 2.2.5) on the other end.
+
+Windows host, viewed from a Mac and then from another PC:
+
+1. † Watch, then open anything that raises a UAC prompt. The viewer says the
+   screen is protected within a second. Leave it a minute: Task Manager shows no
+   core pinned, and `remote.log` gains one line, not thousands. Cancel it: the
+   picture comes back by itself.
+2. † Change the display resolution, then the scaling, then unplug a second
+   monitor. The picture is right each time, and a click lands under the pointer.
+3. Try a resolution whose width is not a multiple of 16 (1366x768, 1680x1050).
+   The picture is not slanted and its colours are right.
+4. Type in Notepad and stop, ten times. The last character is always there.
+5. † Scroll up and down with a wheel, then slowly with a trackpad, and sideways.
+   Up is up, left is left, and slow still moves. Repeat with natural scrolling
+   switched the other way on the viewer.
+6. Put the machine to sleep while it is shared. The viewer ends at once, not
+   after a timeout, and nothing is being shared when it wakes.
+
+Mac host, viewed from Windows and then from another Mac:
+
+7. † On a Retina display, and again with a "More Space" scaled resolution, click
+   the four corners and a small button in the middle. Repeat on a second display
+   placed to the left of the main one.
+8. † Press Stop Control. The viewer says so, and its mouse does nothing. Ask for
+   control again: a new prompt appears.
+9. Turn Screen Recording off for the app, then accept an invite. The Mac explains
+   why nothing is shared, and the other end does not wait.
+10. † Scroll, as in step 5.
+
+Either way round:
+
+11. † While in control hold Shift and press Cmd+Tab or Alt+Tab. Then press the
+    mouse button in the picture, drag out of the window and let go. The host has
+    no key or button stuck, and a click in the black bars does nothing.
+12. With a session live, invite from a third machine. It is told the host is busy
+    and the first session does not flicker.
+13. Click Request Control five times. One prompt. End the session with the prompt
+    still open: it closes.
+14. Invite, then cancel before the other side answers. Its prompt closes.
+15. Accept an invite and pull the viewer's network cable at the same moment. The
+    host stops sharing, and the screen-recording icon leaves a Mac's menu bar.
+16. Invite a machine, and have it accept just as its network is unplugged. The
+    window you are using stays responsive and says it could not be reached.
+17. Play a video on the host over weak Wi-Fi. Smears clear within a second or
+    two. On Windows, `viewer_stats` says `clock=synced` after a few seconds.
 
 **Before finishing:**
 

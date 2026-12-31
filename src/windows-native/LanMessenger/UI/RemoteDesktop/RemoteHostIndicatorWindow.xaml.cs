@@ -33,7 +33,7 @@ namespace LanMessenger.UI.RemoteDesktop;
 // WS_EX_NOACTIVATE keeps a click on Stop from stealing focus from whatever the
 // host was doing.
 
-public sealed partial class RemoteHostIndicatorWindow : Window
+public sealed partial class RemoteHostIndicatorWindow : Window, IRemoteHostIndicator
 {
     private const int GWL_EXSTYLE = -20;
     private const uint WS_EX_NOACTIVATE = 0x08000000;

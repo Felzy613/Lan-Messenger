@@ -27,8 +27,17 @@ import SwiftUI
 //    round: it costs a strip of transmitted pixels and it means a host can
 //    confirm the viewer is seeing what they think they are.
 
+/// What a session needs from the indicator. A seam so that a test running a
+/// whole session does not put a sharing indicator on somebody's screen.
 @MainActor
-final class RemoteHostIndicatorPresenter {
+protocol RemoteHostIndicating: AnyObject {
+    func show(peerName: String, grant: RemoteGrant, startedAt: Date,
+              onRevokeControl: @escaping () -> Void, onStop: @escaping () -> Void)
+    func hide()
+}
+
+@MainActor
+final class RemoteHostIndicatorPresenter: RemoteHostIndicating {
 
     static let shared = RemoteHostIndicatorPresenter()
 

@@ -28,7 +28,7 @@ namespace LanMessenger.Core.Networking.Media;
 
 public sealed class H264DecoderException(string message) : Exception(message);
 
-public sealed class H264Decoder : IDisposable
+public sealed class H264Decoder : IRemoteVideoDecoder
 {
     private const int MF_E_TRANSFORM_NEED_MORE_INPUT = unchecked((int)0xC00D6D72);
     private const int MF_E_TRANSFORM_STREAM_CHANGE   = unchecked((int)0xC00D6D61);
@@ -61,6 +61,7 @@ public sealed class H264Decoder : IDisposable
     private int _height;
     /// Rows the decoder's planes are laid out with; see
     /// DecodedVideoFrame.SurfaceHeight.
+    private int _surfaceWidth;
     private int _surfaceHeight;
 
     /// Raised when the stream cannot progress without an IDR. The session turns
@@ -220,6 +221,7 @@ public sealed class H264Decoder : IDisposable
                 // still better than cropping to a guess.
                 // The surface is what the buffer is laid out with; the
                 // aperture only narrows what is shown.
+                _surfaceWidth = width;
                 _surfaceHeight = height;
 
                 var aperture = ReadDisplayAperture(candidate);
@@ -417,7 +419,7 @@ public sealed class H264Decoder : IDisposable
             buffer2d.Lock2D(out IntPtr scan0, out stride);
             try
             {
-                if (stride <= 0) stride = _width;
+                if (stride <= 0) stride = _surfaceWidth;
                 // The SURFACE height, not the displayed one. _height is cropped
                 // to the display aperture, and sizing the copy with it stops
                 // short of the chroma plane, which begins after every surface
@@ -446,7 +448,9 @@ public sealed class H264Decoder : IDisposable
                 return new DecodedVideoFrame
                 {
                     Width = _width, Height = _height, CaptureUs = captureUs,
-                    Nv12 = managed, Stride = _width, SurfaceHeight = _surfaceHeight,
+                    // Rows are as wide as the surface, like the planes are as
+                    // tall as it. A 1366-wide picture sits in 1376-wide rows.
+                    Nv12 = managed, Stride = _surfaceWidth, SurfaceHeight = _surfaceHeight,
                 };
             }
             finally { buffer.Unlock(); }

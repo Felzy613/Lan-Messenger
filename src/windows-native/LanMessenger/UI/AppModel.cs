@@ -293,7 +293,13 @@ public sealed partial class AppModel : ObservableObject
         var coordinator = new RemoteInviteCoordinator(new RemoteInviteEnvironment
         {
             Send = (frame, ip) => Coordinator.Send(frame, ip),
-            AttachOutbound = (ip, frame) => Coordinator.AttachOutbound(ip, frame),
+            // Off the UI thread: a machine that has just vanished answers nothing,
+            // and the wait for it froze the whole window.
+            AttachOutbound = (ip, frame, completion) => Task.Run(() =>
+            {
+                var connection = RemoteChannelConnector.Connect(ip, frame);
+                if (!_dq.TryEnqueue(() => completion(connection))) connection?.Dispose();
+            }),
             OwnPublicKeyB64 = () => KeyManager.Shared.PublicKeyB64,
             OwnUsername = () => ConfigStore.Shared.Config.Username,
             PrivateKey = () => KeyManager.Shared.PrivateKey,
@@ -305,13 +311,14 @@ public sealed partial class AppModel : ObservableObject
             Contacts = () => ConfigStore.Shared.Config.Contacts
                 .Select(c => new KnownContact(c.PublicKeyB64, c.Username, c.LastIP))
                 .ToList(),
-            HasLiveSession = () => RemoteDesktopController.Shared.IsRunning,
+            HasLiveSession = () => RemoteDesktopController.Shared.IsBusy,
             Registry = () => RemoteDesktopService.Shared.Registry,
             PresentConsent = (request, onOutcome) =>
-                RemoteDesktopController.Shared.PresentConsent(_dq, request, onOutcome),
+                RemoteDesktopController.Shared.PresentConsent(request, onOutcome),
+            DismissConsent = RemoteDesktopController.Shared.DismissConsent,
             StartViewing = (peerName, peerIP, channel) =>
                 RemoteDesktopController.Shared.StartViewing(
-                    _dq, peerName, peerIP, (RemoteAttachedChannel)channel),
+                    peerName, peerIP, (RemoteAttachedChannel)channel),
             ArmHosting = (sessionId, peerName, peerIP) =>
                 RemoteDesktopController.Shared.ArmHosting(sessionId, peerName, peerIP),
         });
@@ -345,9 +352,10 @@ public sealed partial class AppModel : ObservableObject
         // The transport service is reachable from the socket thread and knows
         // nothing about consent or the interface; these two hooks are how the
         // exchange and the session reach back into the model.
+        WinUIRemoteDesktopShell.Shared.Dispatcher = _dq;
         RemoteDesktopService.Shared.Invites = InviteCoordinator;
         RemoteDesktopService.Shared.OnHostAttached = (sessionId, media) =>
-            RemoteDesktopController.Shared.BeginHosting(_dq, sessionId, media);
+            RemoteDesktopController.Shared.BeginHosting(sessionId, media);
 
         // Wired once, on the controller, because a session can end from six
         // places — the Stop button, the kill switch, the workstation locking,

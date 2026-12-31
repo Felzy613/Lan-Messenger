@@ -43,6 +43,12 @@ final class RemoteViewerWindowController {
         }
     }
 
+    /// Why the picture has stopped or the keyboard does nothing, in the title
+    /// bar. Not over the picture, for the reason on `installControlButton`.
+    var hostNotice: String? {
+        didSet { panel?.subtitle = hostNotice ?? "" }
+    }
+
     /// Asks the host for the keyboard and mouse. Nil while viewing self.
     var onRequestControl: (() -> Void)?
 
@@ -57,6 +63,7 @@ final class RemoteViewerWindowController {
         let panel = self.panel ?? makePanel()
         self.panel = panel
         panel.title = title
+        panel.subtitle = hostNotice ?? ""
 
         if hostView == nil {
             let view = VideoHostView()

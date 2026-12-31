@@ -99,7 +99,14 @@ public sealed class RemoteSessionRegistry(Func<DateTime>? now = null, TimeSpan? 
         }
     }
 
-    public bool HasWindow(string sessionId) { lock (_gate) return _windows.ContainsKey(sessionId); }
+    public bool HasWindow(string sessionId)
+    {
+        lock (_gate)
+        {
+            PruneLocked();
+            return _windows.ContainsKey(sessionId);
+        }
+    }
 
     public string? InFlightSessionId(string peerPublicKeyB64)
     {

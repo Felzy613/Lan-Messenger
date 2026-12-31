@@ -28,15 +28,27 @@ final class RemoteInputInjector {
 
     /// Read at every injection, never cached.
     private let grant: () -> RemoteGrant
-    /// The rectangle being shared, in global display points. Normalized
+    /// The rectangle being shared, in global display **points**, read at every
+    /// event because a display can be moved or resized mid-session. Normalized
     /// coordinates resolve against this and nothing else — a viewer sees the
     /// shared surface, so that is the only thing its 0..1 can mean.
+    ///
+    /// Never the captured size. That is in pixels, already scaled down for the
+    /// wire, and has no origin: on a Retina Mac every click landed up to twice as
+    /// far out as it was aimed, and on a second display it landed on the first.
     private let surface: () -> CGRect
+    /// Where events go. Injected so a test can see them without moving the
+    /// pointer of whoever is running it.
+    private let post: (CGEvent) -> Void
 
     private var keysDown: Set<UInt16> = []
     private var unmappedSeen: Set<UInt16> = []
     private var refused = 0
     private var checkedTrust = false
+    private var verticalScroll = RemoteScrollAccumulator()
+    private var horizontalScroll = RemoteScrollAccumulator()
+    /// Where the pointer was last put, so a button can be lifted in place.
+    private var lastLocation: CGPoint?
 
     /// The event source. One per injector rather than one per event: a source
     /// carries the modifier state CGEvent uses to decide what a key means, and a
@@ -44,10 +56,14 @@ final class RemoteInputInjector {
     private let source = CGEventSource(stateID: .privateState)
 
     init(grant: @escaping () -> RemoteGrant,
-         surface: @escaping () -> CGRect = RemoteInputInjector.mainDisplayBounds) {
+         surface: @escaping () -> CGRect = RemoteInputInjector.mainDisplayBounds,
+         post: @escaping (CGEvent) -> Void = RemoteInputInjector.postToSystem) {
         self.grant = grant
         self.surface = surface
+        self.post = post
     }
+
+    static func postToSystem(_ event: CGEvent) { event.post(tap: .cghidEventTap) }
 
     static func mainDisplayBounds() -> CGRect {
         CGDisplayBounds(CGMainDisplayID())
@@ -85,10 +101,14 @@ final class RemoteInputInjector {
     private func injectOne(_ record: RemoteInputRecord) {
         switch record {
         case .pointerMove(let x, let y):
-            postMouse(.mouseMoved, at: point(x, y), button: .left)
+            guard let location = point(x, y) else { return }
+            postMouse(.mouseMoved, at: location, button: .left)
 
         case .pointerButton(let button, let down, let x, let y):
-            let location = point(x, y)
+            // A release goes ahead even when the display has just gone: the
+            // button is still down, and staying down is worse than coming up in
+            // the wrong place.
+            guard let location = point(x, y) ?? (down ? nil : lastLocation) else { return }
             let type: CGEventType
             switch (button, down) {
             case (.left, true):    type = .leftMouseDown
@@ -101,8 +121,11 @@ final class RemoteInputInjector {
             postMouse(type, at: location, button: cgButton(button))
 
         case .pointerScroll(let dx, let dy, _, _):
-            let vertical = Int32(RemoteInputGeometry.clampScroll(Double(dy)))
-            let horizontal = Int32(RemoteInputGeometry.clampScroll(Double(dx)))
+            // The signs pass straight through: CGEvent reads a positive wheel1
+            // as up and a positive wheel2 as left, which is what the wire means.
+            // See PROTOCOL.md → Scroll Direction.
+            let vertical = verticalScroll.add(Double(dy))
+            let horizontal = horizontalScroll.add(Double(dx))
             guard vertical != 0 || horizontal != 0 else { return }
             let event = CGEvent(scrollWheelEvent2Source: source,
                                 units: .line,
@@ -110,7 +133,7 @@ final class RemoteInputInjector {
                                 wheel1: vertical,
                                 wheel2: horizontal,
                                 wheel3: 0)
-            event?.post(tap: .cghidEventTap)
+            if let event { post(event) }
 
         case .key(let usage, let down, _, let modifiers):
             postKey(usage: usage, down: down, modifiers: modifiers)
@@ -121,8 +144,11 @@ final class RemoteInputInjector {
     }
 
     /// Normalized to the shared surface, clamped, and converted to global points.
-    private func point(_ normalizedX: Float, _ normalizedY: Float) -> CGPoint {
+    /// Nil when there is no shared display to resolve against — it has just been
+    /// unplugged — because any answer would be a point on some other display.
+    private func point(_ normalizedX: Float, _ normalizedY: Float) -> CGPoint? {
         let rect = surface()
+        guard !rect.isNull, rect.width > 0, rect.height > 0 else { return nil }
         let x = RemoteInputGeometry.clampUnit(Double(normalizedX))
         let y = RemoteInputGeometry.clampUnit(Double(normalizedY))
         return CGPoint(x: rect.origin.x + x * max(rect.width - 1, 0),
@@ -150,7 +176,8 @@ final class RemoteInputInjector {
 
         let event = CGEvent(mouseEventSource: source, mouseType: eventType,
                             mouseCursorPosition: location, mouseButton: button)
-        event?.post(tap: .cghidEventTap)
+        if let event { post(event) }
+        lastLocation = location
 
         switch type {
         case .leftMouseDown:   heldMouseButtons.insert(.left)
@@ -191,7 +218,7 @@ final class RemoteInputInjector {
         // recently command was pressed. That is the difference between copy and
         // typing a letter into the document.
         event?.flags = HidKeyMap.flags(for: modifiers)
-        event?.post(tap: .cghidEventTap)
+        if let event { post(event) }
 
         if down { keysDown.insert(usage) } else { keysDown.remove(usage) }
     }
@@ -217,8 +244,8 @@ final class RemoteInputInjector {
             else { continue }
             down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
             up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
+            post(down)
+            post(up)
         }
     }
 
@@ -228,22 +255,28 @@ final class RemoteInputInjector {
     /// was down, and a Mac with Command stuck behaves as if possessed. Called
     /// from every teardown path, including the ones that are themselves errors.
     func releaseEverything() {
+        verticalScroll.reset()
+        horizontalScroll.reset()
+
         let held = keysDown
         keysDown.removeAll()
         for usage in held {
             guard let keyCode = HidKeyMap.virtualKey(for: usage) else { continue }
             let event = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
-            event?.post(tap: .cghidEventTap)
+            if let event { post(event) }
         }
 
+        // Lifted where the pointer is. A mouse-up carries a position, and
+        // posting it at the corner of the main display finished a drag there:
+        // the file being dragged was dropped on whatever was in that corner.
         let buttons = heldMouseButtons
         heldMouseButtons.removeAll()
         for button in buttons {
             let type: CGEventType = button == .left ? .leftMouseUp
                                   : button == .right ? .rightMouseUp : .otherMouseUp
             let event = CGEvent(mouseEventSource: source, mouseType: type,
-                                mouseCursorPosition: .zero, mouseButton: button)
-            event?.post(tap: .cghidEventTap)
+                                mouseCursorPosition: lastLocation ?? .zero, mouseButton: button)
+            if let event { post(event) }
         }
 
         if !held.isEmpty || !buttons.isEmpty {

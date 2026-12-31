@@ -6,12 +6,15 @@
     <Grid Background="Black">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
         <!-- Status strip. Carries host_state, which is what turns an
              inexplicable frozen picture into an explanation: a Windows host
-             cannot capture the secure desktop, and saying so beats a mystery. -->
+             cannot capture the secure desktop, and saying so beats a mystery.
+             In its own row: over the button it would hide it for as long as the
+             other machine stayed locked. -->
         <Button x:Name="ControlButton"
                 Grid.Row="0"
                 HorizontalAlignment="Right"
@@ -22,7 +25,7 @@
                 Click="ControlButton_Click" />
 
         <Border x:Name="StatusBar"
-                Grid.Row="0"
+                Grid.Row="1"
                 Background="#B33A1D"
                 Padding="12,6"
                 Visibility="Collapsed">
@@ -39,12 +42,15 @@
              events, and pointer events on a Stretch=Uniform Image report
              coordinates in the image's own space rather than the control's. -->
         <Grid x:Name="InputSurface"
-              Grid.Row="1"
+              Grid.Row="2"
               Background="Transparent"
               IsTabStop="True"
               PointerMoved="Surface_PointerMoved"
               PointerPressed="Surface_PointerPressed"
               PointerReleased="Surface_PointerReleased"
+              PointerCaptureLost="Surface_PointerLost"
+              PointerCanceled="Surface_PointerLost"
+              LostFocus="Surface_LostFocus"
               PointerWheelChanged="Surface_PointerWheelChanged"
               KeyDown="Surface_KeyDown"
               KeyUp="Surface_KeyUp">
@@ -55,7 +61,7 @@
         </Grid>
 
         <TextBlock x:Name="WaitingText"
-                   Grid.Row="1"
+                   Grid.Row="2"
                    Text="Waiting for the first frame…"
                    Foreground="#9AA0A6"
                    FontSize="13"

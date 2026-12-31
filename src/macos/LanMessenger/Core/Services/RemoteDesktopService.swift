@@ -103,6 +103,7 @@ final class RemoteDesktopService {
                              reason: pkt.reason)
             registry.session(id: pkt.sessionId)?.stop()
             registry.cancel(sessionID: pkt.sessionId)
+            invites?.handleEnd(pkt, from: ip)
         default:
             break
         }
