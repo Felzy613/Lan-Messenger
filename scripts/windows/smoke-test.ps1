@@ -85,6 +85,21 @@ if ($SkipInstall) {
         exit 1
     }
 }
+
+# ── Clear the way for our own copy ──────────────────────────────────────────
+# The app runs one copy at a time: a second launch hands over to the first and
+# exits 0, which below would read as an early exit. A silent install has already
+# started one (the WizardSilent entry in LanMessenger.iss), so stop it.
+$running = @(Get-Process -Name 'LanMessenger' -ErrorAction SilentlyContinue)
+if ($running.Count -gt 0) {
+    if ($SkipInstall) {
+        Write-Log "::error::LAN Messenger is already running (PID=$($running.Id -join ', ')). Quit it first."
+        exit 1
+    }
+    Write-Log "Stopping the copy the installer started (PID=$($running.Id -join ', '))"
+    $running | Stop-Process -Force
+    $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+}
 Write-Log "Launching $ExePath..."
 
 # ── Launch the app ──────────────────────────────────────────────────────────

@@ -914,6 +914,20 @@ Use the smallest sufficient set for the change:
   (33pt vs 34pt), which would shift every item to the left on each new message.
   Covered by `MenuBarGlyphTests`, which render the image under all four menu bar
   appearances and sample pixels. Not covered: how it looks on a real bar.
+- Do not let two copies of the Windows app run, and do not call
+  `AppNotificationManager.Default.Register()` before subscribing
+  `NotificationInvoked`. With no subscriber at that moment Windows answers every
+  toast click by starting a new process, and nothing stopped that process from
+  being a second whole app. The TCP listener sets `ReuseAddress`, which on
+  Windows lets both bind 54232 and gives each connection to only one of them, so
+  the user saw "it doesn't show up on the one that's open, I have to click the
+  popup": the clicked-open copy had only read the message from disk. Both copies
+  also save whole history and config files over each other. `SingleInstance`
+  (a named mutex and event) is taken first thing in `App.OnLaunched`; a second
+  launch asks the first to show its window and exits. A start that fails must
+  release it and exit, or an invisible process turns away every later launch.
+  `smoke-test.ps1` stops the copy the silent installer starts for the same
+  reason. Covered by `SingleInstanceTests`; the toast click itself is not.
 - Do not call a WinRT picker (`FileOpenPicker`, `FileSavePicker`,
   `FolderPicker`) from the Windows app. They route through a shell-broker COM
   surrogate that throws `COMException 0x80004005` in this unpackaged process,

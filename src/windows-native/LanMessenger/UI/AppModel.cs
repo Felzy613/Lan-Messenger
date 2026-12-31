@@ -1397,6 +1397,18 @@ public sealed partial class AppModel : ObservableObject
         SelectedConversationId = publicKeyB64;
     }
 
+    /// Selects an existing thread by id, for a clicked notification. Unlike
+    /// StartConversation the sender need not be a saved contact. False when the
+    /// thread is gone, because the toast can outlive it.
+    public bool OpenConversation(string conversationId)
+    {
+        if (!Messages.ContainsKey(conversationId)) return false;
+        SelectedConversationId = conversationId;
+        // The sidebar moves its highlight only when the list is refreshed.
+        RefreshConversations();
+        return true;
+    }
+
     public void DeleteContact(string publicKeyB64)
     {
         if (ConfigStore.Shared.Config.Contacts.RemoveAll(c => c.PublicKeyB64 == publicKeyB64) == 0) return;
@@ -1499,7 +1511,8 @@ public sealed partial class AppModel : ObservableObject
                 TouchPeer(sender);
             switch (pkt)
             {
-                case ValidatedText or ValidatedTyping or ValidatedReceipt or ValidatedDelete:
+                case ValidatedText or ValidatedTyping or ValidatedReceipt or ValidatedDelete
+                     or ValidatedEdit:
                     MessagingService.Shared.HandlePacket(pkt); break;
                 case ValidatedFileStart or ValidatedFileChunk or ValidatedFileEnd:
                     FileTransferService.Shared.HandlePacket(pkt); break;
@@ -1516,6 +1529,12 @@ public sealed partial class AppModel : ObservableObject
                     UpsertPeer(vd.SenderIP, vd.Packet.Username, vd.Packet.Port,
                                vd.Packet.PublicKeyB64, vd.Packet.RelayIdHash, vd.Packet.Ips,
                                ProtocolCapability.Sanitize(vd.Packet.Caps));
+                    break;
+                default:
+                    // Unlike Swift, C# does not complain about a missing case.
+                    // ValidatedEdit had none, so every edit made over the LAN
+                    // was validated and then dropped with nothing to show it.
+                    LanLogger.Error("Net", $"no handler for {pkt.GetType().Name} from {pkt.SenderIP}");
                     break;
             }
         };
@@ -1541,7 +1560,7 @@ public sealed partial class AppModel : ObservableObject
             }
             RefreshConversations();
             if (entry.Incoming && ShouldShowNotification)
-                NotificationService.Shared.ShowMessage(entry.Sender, entry.Text);
+                NotificationService.Shared.ShowMessage(peer, entry.Sender, entry.Text);
         };
 
         MessagingService.Shared.OnStatusUpdate = (peer, msgId, status) =>
@@ -1654,7 +1673,7 @@ public sealed partial class AppModel : ObservableObject
             // Its chunks decrypted under the key, so the device is at `address`.
             NotePeerAddress(peer, address, sender);
             if (ShouldShowNotification)
-                NotificationService.Shared.ShowFileReceived(sender, Path.GetFileName(path));
+                NotificationService.Shared.ShowFileReceived(peer, sender, Path.GetFileName(path));
             var entry = new MessageEntry
             {
                 Sender = sender, Text = $"__FILE__:{path}", Incoming = true,

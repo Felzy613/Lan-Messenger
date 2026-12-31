@@ -423,7 +423,8 @@ them honest. See [REMOTE_DESKTOP.md](REMOTE_DESKTOP.md).
 |---|---|
 | `src/windows-native/LanMessenger/Core/Services/MessagingService.cs` | Text send/receive, typing, receipts, pending retry, reply metadata, logs, and status updates. |
 | `src/windows-native/LanMessenger/Core/Services/FileTransferService.cs` | File send/receive, encrypted chunks, per-transfer channels, queued retry, and progress callbacks. |
-| `src/windows-native/LanMessenger/Core/Services/NotificationService.cs` | Windows toast notification wrapper. |
+| `src/windows-native/LanMessenger/Core/Services/NotificationService.cs` | Windows toast notification wrapper. Each toast names its conversation, and `Activated` reports a click inside the running process. |
+| `src/windows-native/LanMessenger/Core/Services/SingleInstance.cs` | Keeps the app to one copy per Windows session, using a named mutex and event; a second launch shows the first one's window. |
 | `src/windows-native/LanMessenger/Core/Services/UpdateService.cs` | GitHub release checks, EXE download, SHA256 verification, elevated silent installer handoff, and exit. Also builds the in-app changelog (`StripReleasePageSections` + `MergedReleaseNotes`), which merges every release between the installed build and the offered one. |
 | `src/windows-native/LanMessenger/Core/Services/LanLogger.cs` | Structured log writer under `%APPDATA%\LanMessenger\Logs`. Owns the `LogChannel` enum, from which the bug-report export bundle is derived. |
 | `src/windows-native/LanMessenger/Core/Services/RelayClient.cs` | HTTP client for the cloud relay mailbox: store, fetch, and delete offline records. |
@@ -487,6 +488,7 @@ them honest. See [REMOTE_DESKTOP.md](REMOTE_DESKTOP.md).
 | `src/windows-native/LanMessenger.Tests/GlassTokensTests.cs` | Mirror of the Swift token suite: spot values, contrast floors, avatar agreement. |
 | `src/windows-native/LanMessenger.Tests/SheetScrollEdgesTests.cs` | The scroll edges' colour arithmetic: compositing, sampling a gradient at a position, the fade's stops, an opaque scrolling-sheet ground, and the sheen reaching the top edge but not the bottom. |
 | `src/windows-native/LanMessenger.Tests/AvatarPaletteTests.cs` | Mirror of the Swift avatar suite, against the shared vector. |
+| `src/windows-native/LanMessenger.Tests/SingleInstanceTests.cs` | A second launch is refused and shows the first copy, including one made while that copy is still starting, and quitting frees the name. |
 | `src/windows-native/LanMessenger.Tests/TestIsolationTests.cs` | Mirror of the Swift suite: logs, config and history resolve to scratch under MSTest, never to `%APPDATA%`. |
 | `src/windows-native/LanMessenger.Tests/PeerIdTests.cs` | Mirror of the Swift conversation-id and claimed-sender suites, against the shared vector. |
 | `src/windows-native/LanMessenger.Tests/ClipboardAttachmentsTests.cs` | Ctrl+V paste precedence and pasted-image filename safety. |

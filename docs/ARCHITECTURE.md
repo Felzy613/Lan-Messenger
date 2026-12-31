@@ -118,7 +118,9 @@ Use [FILE_MAP.md](FILE_MAP.md) for the detailed inventory.
 
 ### Windows
 
-1. `App.OnLaunched` creates and activates `MainWindow`.
+1. `App.OnLaunched` claims `SingleInstance`. If a copy is already running, this
+   one asks it to show its window and exits; otherwise it creates and activates
+   `MainWindow`.
 2. `MainWindow` creates `AppModel` with the current `DispatcherQueue`.
 3. `AppModel.Start` logs crypto runtime diagnostics, sets a non-default username
    from `Environment.UserName`, starts networking, registers notifications, loads
@@ -742,6 +744,11 @@ Important files:
   `Styles/GlassTokens.xaml`: brushes and styles from the tokens.
 
 The tray icon is always present. Closing can hide to tray based on config.
+
+Only one copy runs per Windows session. A second launch (the Start menu icon
+while the window is in the tray, say) and a clicked toast both bring the existing
+window forward through `MainWindow.ShowWindowFromTray`. A toast carries its
+conversation id, so clicking it also opens that thread.
 
 `AppModel.TotalUnreadCount` is recomputed every time conversations refresh (sum
 of unread counts across active, non-archived conversations). `MainWindow`

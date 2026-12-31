@@ -11,6 +11,16 @@ public partial class App : Application
 
     private static readonly StringBuilder _diag = new();
 
+    // Held for the life of the process; see SingleInstance.
+    private static LanMessenger.Core.Services.SingleInstance? _instance;
+
+    /// <summary>Called when quitting begins, so a relaunch is not turned away.</summary>
+    public static void ReleaseInstance()
+    {
+        _instance?.Dispose();
+        _instance = null;
+    }
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int MessageBox(nint hWnd, string text, string caption, uint type);
 
@@ -66,14 +76,33 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+        // Before anything opens a port or reads history. Two copies would split
+        // the incoming messages between two windows.
+        _instance = LanMessenger.Core.Services.SingleInstance.TryAcquire(
+            LanMessenger.Core.Services.SingleInstance.AppName);
+        if (_instance is null)
+        {
+            LanMessenger.Core.Services.LanLogger.Info(
+                "App", "already running: asked that copy to show its window, exiting");
+            Environment.Exit(0);
+            return;
+        }
+
         try
         {
-            MainWindow = new MainWindow();
-            MainWindow.Activate();
+            var window = new MainWindow();
+            MainWindow = window;
+            window.Activate();
+            _instance.OnShowRequested(() =>
+                window.DispatcherQueue.TryEnqueue(window.ShowWindowFromTray));
         }
         catch (Exception ex)
         {
+            ReleaseInstance();
             LogAndAlert(ex);
+            // Without a window this process is invisible, and it may already hold
+            // the message port, so the next launch would receive nothing.
+            Environment.Exit(1);
         }
     }
 

@@ -72,6 +72,12 @@ public sealed partial class MainWindow : Window
                 DispatcherQueue.TryEnqueue(() => ApplyTheme(root));
         }
 
+        // Before the model, whose constructor registers for toasts: a click that
+        // started the app is delivered straight after that. It is queued, so it
+        // runs once this constructor has finished.
+        Core.Services.NotificationService.Shared.Activated += id =>
+            DispatcherQueue.TryEnqueue(() => OpenFromNotification(id));
+
         Model = new AppModel(DispatcherQueue.GetForCurrentThread());
 
         var appWindow = AppWindow;
@@ -335,6 +341,7 @@ public sealed partial class MainWindow : Window
             HideWindow();
             return;
         }
+        App.ReleaseInstance();
         // The app is actually exiting — announce departure so peers flip us
         // offline instantly instead of waiting out the silence timeout. The send
         // is a non-blocking UDP sendto handed to the kernel, so it completes
@@ -349,14 +356,25 @@ public sealed partial class MainWindow : Window
         AppWindow.Hide();
     }
 
+    // A clicked toast opens the conversation it was about. Selected before the
+    // window is shown, because showing it marks the selected conversation read.
+    private void OpenFromNotification(string? conversationId)
+    {
+        if (conversationId is not null && Model.OpenConversation(conversationId)) ShowChatPage();
+        ShowWindowFromTray();
+    }
+
+    // Also how a second launch and a clicked toast bring this window forward,
+    // so it may already be on screen.
     public void ShowWindowFromTray()
     {
         _isHiddenToTray = false;
         var aw = AppWindow;
         aw.Show();
-        // Bring to foreground.
+        // Bring to foreground. Restore only from minimised: on a maximised
+        // window SW_RESTORE would shrink it.
         var hwnd = WindowNative.GetWindowHandle(this);
-        ShowWindow(hwnd, SW_RESTORE);
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
         // Mark the current conversation read now that the user can see it.
         // This catches messages that arrived while the window was hidden.
@@ -370,6 +388,7 @@ public sealed partial class MainWindow : Window
 
     private void QuitFromTray()
     {
+        App.ReleaseInstance();
         // Application.Exit() may not raise AppWindow.Closing, so announce
         // departure here too. A duplicate goodbye is harmless (peers dedup it).
         Model.Coordinator.SendGoodbye();
@@ -381,6 +400,7 @@ public sealed partial class MainWindow : Window
     private const int SW_RESTORE = 9;
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
 
     // MARK: - Taskbar unread badge (ITaskbarList3 overlay icon)
 

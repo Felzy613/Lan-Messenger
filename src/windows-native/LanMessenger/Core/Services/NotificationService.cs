@@ -134,8 +134,24 @@ public sealed class NotificationService
 
     // -----------------------------------------------------------------------
 
+    // The toast argument naming the conversation a click should open.
+    private const string ConversationArgument = "conversation";
+
     private bool _registered;
     private bool _useClassicToast;
+
+    /// <summary>
+    /// The user clicked a toast. Carries the conversation id (PeerId) it was
+    /// about, or null when the toast does not name one. Raised on a background
+    /// thread.
+    /// </summary>
+    public event Action<string?>? Activated;
+
+    // A classic toast raises its click through its own managed wrapper, so one
+    // that has been garbage collected can no longer be clicked. Bounded: only
+    // the recent ones are still on screen or near the top of the action centre.
+    private const int MaxClassicToasts = 20;
+    private readonly Queue<ToastNotification> _classicToasts = new();
 
     private NotificationService() { }
 
@@ -155,7 +171,11 @@ public sealed class NotificationService
                 LanLogger.Warn("Notifications",
                     $"SetCurrentProcessExplicitAppUserModelID returned HRESULT 0x{aumidResult:X8}.");
 
-            // Step 2: register with the Windows App SDK notification manager.
+            // Step 2: say who handles a click, THEN register. Without a
+            // subscriber at the moment Register() runs, Windows answers every
+            // click on a toast by starting a new process, and the app ended up
+            // running twice with the messages going to only one of the windows.
+            AppNotificationManager.Default.NotificationInvoked += OnNotificationInvoked;
             AppNotificationManager.Default.Register();
             _registered = true;
             LanLogger.Info("Notifications", "AppNotificationManager registered successfully.");
@@ -172,39 +192,53 @@ public sealed class NotificationService
         }
     }
 
-    public void ShowMessage(string from, string text)
+    private void OnNotificationInvoked(AppNotificationManager sender, AppNotificationActivatedEventArgs args)
+    {
+        // Called by the platform on its own thread, where a throw ends the process.
+        try
+        {
+            args.Arguments.TryGetValue(ConversationArgument, out var conversationId);
+            Activated?.Invoke(conversationId);
+        }
+        catch (Exception ex)
+        {
+            LanLogger.Warn("Notifications", $"toast click failed: {ex.Message}");
+        }
+    }
+
+    public void ShowMessage(string conversationId, string from, string text)
     {
         if (!_registered) return;
         var body = text.Length > 120 ? text[..120] + "…" : text;
-        if (_useClassicToast) { ShowClassic(from, body); return; }
+        if (_useClassicToast) { ShowClassic(conversationId, from, body); return; }
         try
         {
-            var builder = MakeBuilder().AddText(from).AddText(body);
+            var builder = MakeBuilder(conversationId).AddText(from).AddText(body);
             AppNotificationManager.Default.Show(builder.BuildNotification());
         }
         catch (Exception ex)
         {
             LanLogger.Warn("Notifications", $"ShowMessage via AppNotificationManager failed: {ex.Message}");
             _useClassicToast = true;
-            ShowClassic(from, body);
+            ShowClassic(conversationId, from, body);
         }
     }
 
-    public void ShowFileReceived(string from, string filename)
+    public void ShowFileReceived(string conversationId, string from, string filename)
     {
         if (!_registered) return;
         var body = $"Sent you a file: {filename}";
-        if (_useClassicToast) { ShowClassic(from, body); return; }
+        if (_useClassicToast) { ShowClassic(conversationId, from, body); return; }
         try
         {
-            var builder = MakeBuilder().AddText(from).AddText(body);
+            var builder = MakeBuilder(conversationId).AddText(from).AddText(body);
             AppNotificationManager.Default.Show(builder.BuildNotification());
         }
         catch (Exception ex)
         {
             LanLogger.Warn("Notifications", $"ShowFileReceived via AppNotificationManager failed: {ex.Message}");
             _useClassicToast = true;
-            ShowClassic(from, body);
+            ShowClassic(conversationId, from, body);
         }
     }
 
@@ -213,9 +247,9 @@ public sealed class NotificationService
     // Disturb, without the caveats of "reminder" (silently dropped unless it
     // has a background-activating button) or "alarm" (loops ringtone audio).
     // See toast schema docs for the scenario attribute.
-    private static AppNotificationBuilder MakeBuilder()
+    private static AppNotificationBuilder MakeBuilder(string conversationId)
     {
-        var builder = new AppNotificationBuilder();
+        var builder = new AppNotificationBuilder().AddArgument(ConversationArgument, conversationId);
         if (AppNotificationBuilder.IsUrgentScenarioSupported())
             builder.SetScenario(AppNotificationScenario.Urgent);
         return builder;
@@ -299,7 +333,7 @@ public sealed class NotificationService
 
     // Classic Windows.UI.Notifications path — works without COM activator
     // registration; requires AUMID (set above) and the Start Menu shortcut.
-    private static void ShowClassic(string heading, string body)
+    private void ShowClassic(string conversationId, string heading, string body)
     {
         try
         {
@@ -311,8 +345,11 @@ public sealed class NotificationService
             // window has focus and break through Focus Assist.
             var toastElement = (XmlElement)xml.GetElementsByTagName("toast")[0]!;
             toastElement.SetAttribute("scenario", "urgent");
-            ToastNotificationManager.CreateToastNotifier(AumId)
-                                    .Show(new ToastNotification(xml));
+            var toast = new ToastNotification(xml);
+            toast.Activated += (_, _) => Activated?.Invoke(conversationId);
+            _classicToasts.Enqueue(toast);
+            while (_classicToasts.Count > MaxClassicToasts) _classicToasts.Dequeue();
+            ToastNotificationManager.CreateToastNotifier(AumId).Show(toast);
         }
         catch (Exception ex)
         {

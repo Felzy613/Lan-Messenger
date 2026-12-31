@@ -341,7 +341,7 @@ dotnet vstest $testDll.FullName --logger:"console;verbosity=normal"
 Sort by write time and print it: after a failed build the previous DLL is still
 there, and an unsorted pick runs it and reports green from stale code.
 
-Current suite: **414 passing**, last run on real Windows hardware 2026-09-23.
+Current suite: **450 passing**, last run on real Windows hardware 2026-12-30.
 
 Coverage mirrors the macOS areas: config, crypto, frame codec, history, message
 status, network interface monitoring, packet validation, presence, message

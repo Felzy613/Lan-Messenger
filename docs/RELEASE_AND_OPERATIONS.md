@@ -282,6 +282,7 @@ It:
 - silently installs the Inno EXE;
 - waits up to 3 minutes for installer completion;
 - finds `LanMessenger.exe`;
+- stops the copy the silent install started, since only one can run at a time;
 - launches the app;
 - waits for startup;
 - holds a stability window;
