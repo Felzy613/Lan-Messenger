@@ -74,7 +74,7 @@ final class FileTransferService {
     private let sendQueue  = DispatchQueue(label: "com.dave.lanmessenger.file-send", qos: .userInitiated)
 
     // Last failed outgoing attempt per peer. retryQueue is invoked on every
-    // discovery heartbeat (~1.5 s) via deliverPendingFiles; without a cooldown,
+    // discovery heartbeat (~1.5 s) via deliverQueued; without a cooldown,
     // a peer that accepts UDP discovery but rejects/times out TCP would be
     // re-attempted back-to-back with a 10 s connect-timeout each time.
     private var lastSendFailureAt: [String: Date] = [:]
