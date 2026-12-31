@@ -59,7 +59,7 @@ public sealed class EncodedVideoFrame
     public required ulong CaptureUs { get; init; }
 }
 
-public sealed class H264Encoder : IDisposable
+public sealed class H264Encoder : IRemoteVideoEncoder
 {
     private const int MF_E_TRANSFORM_NEED_MORE_INPUT = unchecked((int)0xC00D6D72);
     private const int MF_E_TRANSFORM_STREAM_CHANGE   = unchecked((int)0xC00D6D61);
@@ -578,28 +578,34 @@ public sealed class H264Encoder : IDisposable
     /// silent, so there may not be one for a while.
     public void LatchKeyframe() => Interlocked.Exchange(ref _forceKeyframe, 1);
 
+    public bool KeyframePending => Volatile.Read(ref _forceKeyframe) == 1;
+
     /// Encodes one NV12 frame. `stride` is the luma row pitch, which is not
     /// necessarily the width.
     ///
     /// Called from the capture thread. On the async path the encoded frame does
     /// NOT come back before this returns — it arrives later, on the pump thread.
-    public void Encode(ReadOnlySpan<byte> nv12, int stride, ulong captureUs)
+    ///
+    /// False when the encoder had no room. That used to be silent, and on a
+    /// screen that had just stopped moving the frame it lost was the last one.
+    public bool Encode(ReadOnlySpan<byte> nv12, int stride, ulong captureUs)
     {
         var encoder = _encoder;
-        if (encoder is null) return;
+        if (encoder is null) return false;
         Interlocked.Increment(ref _encodeCalls);
 
-        if (Interlocked.Exchange(ref _forceKeyframe, 0) == 1)
+        bool forced = Interlocked.Exchange(ref _forceKeyframe, 0) == 1;
+        if (forced)
         {
             _codecApi?.Value?.TrySet(CodecApiProperty.VideoForceKeyFrame, 1u, "ForceKeyFrame");
         }
 
-        int size = nv12.Length;
+        int size = Nv12Layout.PackedLength(_width, _height);
         using var buffer = MediaFactory.MFCreateMemoryBuffer(size);
         unsafe
         {
             buffer.Lock(out IntPtr data, out _, out _);
-            nv12.CopyTo(new Span<byte>((void*)data, size));
+            Nv12Layout.CopyPacked(nv12, stride, _width, _height, new Span<byte>((void*)data, size));
             buffer.Unlock();
             buffer.CurrentLength = size;
         }
@@ -622,14 +628,18 @@ public sealed class H264Encoder : IDisposable
         sample.SampleDuration = 10_000_000L / _frameRate;
         _sampleIndex++;
 
-        if (_inputCredits is not null) SubmitAsync(encoder, sample, captureUs);
-        else SubmitSync(encoder, sample, captureUs);
+        bool taken = _inputCredits is not null
+            ? SubmitAsync(encoder, sample, captureUs)
+            : SubmitSync(encoder, sample, captureUs);
+        // The request was for a frame that went in, and this one did not.
+        if (forced && !taken) LatchKeyframe();
+        return taken;
     }
 
     /// An async MFT asks for input; it is not told. ProcessInput before a
     /// METransformNeedInput has arrived returns E_UNEXPECTED, so a credit has to
     /// be in hand before the sample goes anywhere near it.
-    private void SubmitAsync(IMFTransform encoder, IMFSample sample, ulong captureUs)
+    private bool SubmitAsync(IMFTransform encoder, IMFSample sample, ulong captureUs)
     {
         // One frame period, no longer. Waiting for a busy encoder only queues a
         // picture that is already stale — and on a still screen the next capture
@@ -641,14 +651,14 @@ public sealed class H264Encoder : IDisposable
         if (!_budget.TryAcquire())
         {
             Interlocked.Increment(ref _droppedForBackpressure);
-            return;
+            return false;
         }
 
         if (!_inputCredits!.Wait(Math.Max(1, 1000 / _frameRate)))
         {
             _budget.Release();
             Interlocked.Increment(ref _droppedForBackpressure);
-            return;
+            return false;
         }
 
         try
@@ -662,6 +672,7 @@ public sealed class H264Encoder : IDisposable
             encoder.ProcessInput(0, sample, 0);
             Interlocked.Increment(ref _submitted);
             Interlocked.Exchange(ref _consecutiveFailures, 0);
+            return true;
         }
         catch (SharpGenException ex)
         {
@@ -671,12 +682,13 @@ public sealed class H264Encoder : IDisposable
             _budget.Release();
             try { _inputCredits.Release(); } catch (ObjectDisposedException) { }
             NoteEncoderFailure("ProcessInput", ex.ResultCode);
+            return false;
         }
     }
 
     /// The classic loop, for SoftwareSync and HardwareSync transforms: push one
     /// in, then pull until it asks for more.
-    private void SubmitSync(IMFTransform encoder, IMFSample sample, ulong captureUs)
+    private bool SubmitSync(IMFTransform encoder, IMFSample sample, ulong captureUs)
     {
         // The same guard on the synchronous path. `Drain` pulls everything the
         // transform has after each attempt, so this should never bite here — but
@@ -686,9 +698,10 @@ public sealed class H264Encoder : IDisposable
         {
             Interlocked.Increment(ref _droppedForBackpressure);
             Drain(encoder);
-            return;
+            return false;
         }
 
+        bool taken = false;
         for (int attempt = 0; attempt < 8; attempt++)
         {
             try
@@ -696,6 +709,7 @@ public sealed class H264Encoder : IDisposable
                 _pendingCaptureUs.Enqueue(captureUs);
                 encoder.ProcessInput(0, sample, 0);
                 Interlocked.Increment(ref _submitted);
+                taken = true;
                 break;
             }
             catch (SharpGenException ex) when (ex.ResultCode.Code == MF_E_NOTACCEPTING)
@@ -710,18 +724,21 @@ public sealed class H264Encoder : IDisposable
                 _budget.Release();
                 LanLogger.Remote("error",
                     reason: "MF_E_TRANSFORM_ASYNC_LOCKED — MF_TRANSFORM_ASYNC_UNLOCK was not accepted");
-                return;
+                return false;
             }
             catch (SharpGenException ex)
             {
                 _pendingCaptureUs.TryDequeue(out _);
                 _budget.Release();
                 NoteEncoderFailure("ProcessInput", ex.ResultCode);
-                return;
+                return false;
             }
         }
 
+        // Refused every time: its slot was never used.
+        if (!taken) _budget.Release();
         Drain(encoder);
+        return taken;
     }
 
     /// Synchronous path only. An async MFT gets exactly one ReadOutput per

@@ -36,7 +36,7 @@ final class RemoteConsentPresenter {
     /// stack prompts can paper a screen with them, and the second one would in
     /// any case be answering for a session the first already decided.
     func isPresenting(sessionID: String) -> Bool {
-        panels.keys.contains { $0.hasPrefix(sessionID) }
+        panels.keys.contains { $0.hasPrefix("\(sessionID):") }
     }
 
     /// Shows the prompt. `onOutcome` fires exactly once, whatever happens —
@@ -62,8 +62,11 @@ final class RemoteConsentPresenter {
     /// Takes a prompt down without an answer — the session ended underneath it,
     /// or the peer withdrew. The outcome handler is still called, because a
     /// caller waiting on one exactly once must not be left waiting.
+    ///
+    /// The whole id has to match. An empty one used to match every prompt, so
+    /// ending one session also declined an invite somebody else had just sent.
     func dismiss(sessionID: String, reason: RemoteDeclineReason) {
-        for (id, panel) in panels where id.hasPrefix(sessionID) {
+        for (id, panel) in panels where id.hasPrefix("\(sessionID):") {
             panel.finish(.declined(reason))
         }
     }

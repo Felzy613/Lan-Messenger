@@ -130,7 +130,10 @@ final class AppModel: ObservableObject {
         media.onClosed = { [weak self] error in
             previous?(error)
             Task { @MainActor [weak self] in
-                guard let self, self.remoteSession.isRunning else { return }
+                // This channel's session only. A refused viewer's channel closes
+                // too, and must not take the live session down with it.
+                guard let self, self.remoteSession.isRunning,
+                      self.remoteSession.isCurrent(media) else { return }
                 NetLogger.remote(event: "channel_closed",
                                  sessionID: media.sessionID,
                                  reason: error.map { "\($0)" } ?? "peer ended")
@@ -158,8 +161,7 @@ final class AppModel: ObservableObject {
     /// single "accept" that quietly included input would be a protocol
     /// violation, not a shortcut.
     private func presentControlRequest(peerName: String, peerIP: String, peerKey: String) {
-        let sessionID = RemoteDesktopService.shared.registry
-            .inFlightSessionID(forPeer: peerKey) ?? ""
+        guard let sessionID = remoteSession.sessionID else { return }
         let trust = PeerKeyTrustEvaluator.evaluate(
             peerPublicKeyB64: peerKey,
             peerIP: peerIP,
@@ -190,8 +192,7 @@ final class AppModel: ObservableObject {
                     NetLogger.remote(event: "control_refused", peer: peerIP)
                     return
                 }
-                guard self.remoteSession.grantControl() else { return }
-                self.remoteSession.sendControl(.controlGrant)
+                self.remoteSession.grantControl(forSession: sessionID)
             }
         }
     }
@@ -209,8 +210,8 @@ final class AppModel: ObservableObject {
             send: { [weak self] frame, ip in
                 self?.coordinator.send(frame: frame, toIP: ip)
             },
-            attachOutbound: { [weak self] ip, frame in
-                self?.coordinator.attachOutbound(toIP: ip, frame: frame) ?? -1
+            attachOutbound: { ip, frame, completion in
+                RemoteChannelConnector.attach(ip: ip, frame: frame, completion: completion)
             },
             ownPublicKeyB64: { KeyManager.shared.publicKeyB64 },
             ownUsername: { ConfigStore.shared.config.username },
@@ -227,10 +228,20 @@ final class AppModel: ObservableObject {
                                  lastIP: $0.lastIP)
                 }
             },
-            hasLiveSession: { [weak self] in self?.remoteSession.isRunning ?? false },
+            hasLiveSession: { [weak self] in
+                guard let self else { return false }
+                if self.remoteSession.isBusy { return true }
+                // Promised to a viewer who has not attached yet. The promise
+                // lasts exactly as long as their accept window.
+                guard let armed = self.armedHosting else { return false }
+                return RemoteDesktopService.shared.registry.hasWindow(sessionID: armed.sessionID)
+            },
             registry: { RemoteDesktopService.shared.registry },
             presentConsent: { request, onOutcome in
                 RemoteConsentPresenter.shared.present(request, onOutcome: onOutcome)
+            },
+            dismissConsent: { sessionID in
+                RemoteConsentPresenter.shared.dismiss(sessionID: sessionID, reason: .declined)
             },
             startViewing: { [weak self] peerName, peerIP, media in
                 self?.startViewing(peerName: peerName, peerIP: peerIP, media: media)
@@ -532,6 +543,12 @@ final class AppModel: ObservableObject {
 
     /// The peer accepted and their media channel is attached. Show it.
     private func startViewing(peerName: String, peerIP: String, media: MediaSession) {
+        // Checked before anything is written down: the audit trail and the
+        // control prompt of a live session go by these fields.
+        guard !remoteSession.isBusy else {
+            refuseRemoteChannel(media, peerIP: peerIP)
+            return
+        }
         remoteAuditPeer = media.peerPublicKeyB64
         remoteSessionPeer = (peerName, peerIP, media.peerPublicKeyB64)
         adoptChannelClose(media, reason: .networkLost)
@@ -557,8 +574,7 @@ final class AppModel: ObservableObject {
             } catch {
                 NetLogger.remote(event: "error", peer: peerIP,
                                  reason: "viewer start failed: \(error)")
-                media.stop()
-                presentRemoteStartFailure(error)
+                failRemoteStart(media, peerIP: peerIP, error: error)
             }
         }
     }
@@ -572,9 +588,16 @@ final class AppModel: ObservableObject {
         guard let armed = armedHosting, armed.sessionID == sessionID else {
             NetLogger.remote(event: "host_ignored", sessionID: sessionID,
                              reason: "attach with no armed accept")
+            // Closed, not just ignored. Left open it keeps that peer in flight,
+            // and everything they ask for next is refused as busy.
+            media.stop()
             return
         }
         armedHosting = nil
+        guard !remoteSession.isBusy else {
+            refuseRemoteChannel(media, peerIP: armed.peerIP)
+            return
+        }
         remoteAuditPeer = media.peerPublicKeyB64
         remoteSessionPeer = (armed.peerName, armed.peerIP, media.peerPublicKeyB64)
         adoptChannelClose(media, reason: .networkLost)
@@ -587,9 +610,27 @@ final class AppModel: ObservableObject {
             } catch {
                 NetLogger.remote(event: "error", peer: armed.peerIP, sessionID: sessionID,
                                  reason: "host start failed: \(error)")
-                media.stop()
+                failRemoteStart(media, peerIP: armed.peerIP, error: error)
             }
         }
+    }
+
+    /// Turns away a channel that arrived while a session is live, and leaves the
+    /// live session exactly as it was.
+    private func refuseRemoteChannel(_ media: MediaSession, peerIP: String) {
+        NetLogger.remote(event: "channel_refused", peer: peerIP, sessionID: media.sessionID,
+                         reason: "a session is already live")
+        inviteCoordinator.sendEnd(sessionID: media.sessionID, to: peerIP, reason: .error)
+        media.stop()
+    }
+
+    /// A session that never got going. Closes the channel, tells the peer, and
+    /// says why here, unless the reason is only that the peer left.
+    private func failRemoteStart(_ media: MediaSession, peerIP: String, error: Error) {
+        inviteCoordinator.sendEnd(sessionID: media.sessionID, to: peerIP, reason: .error)
+        media.stop()
+        if case RemoteDesktopSession.StartFailure.channelClosed = error { return }
+        presentRemoteStartFailure(error)
     }
 
     func stopRemoteSession() {
@@ -608,7 +649,7 @@ final class AppModel: ObservableObject {
                 isSavedContact: isContact,
                 isOnline: peer?.isOnline ?? false,
                 advertisesRemoteDesktop: peer?.supportsRemoteDesktop ?? false,
-                hasSessionInFlight: remoteSession.isRunning))
+                hasSessionInFlight: remoteSession.isBusy))
     }
 
     private func refreshRemoteSessionState() {
@@ -618,6 +659,7 @@ final class AppModel: ObservableObject {
         // call sites so a revoke arriving over the wire is treated identically
         // to one made locally.
         remoteViewerWindow.isControlling = remoteSession.grant.grant == .control
+        remoteViewerWindow.hostNotice = remoteSession.hostState?.viewerNotice
         if let mode = remoteSession.mode, let size = remoteSession.dimensions {
             remoteSessionSummary = "\(mode.peerName) · \(size.width)x\(size.height)"
         } else {

@@ -91,4 +91,34 @@ final class RemoteInputGeometryTests: XCTestCase {
         XCTAssertEqual(RemoteInputGeometry.clampScroll(3), 3)
         XCTAssertEqual(RemoteInputGeometry.clampScroll(.nan), 0)
     }
+
+    // The same numbers as `RemoteInputGeometryTests` on Windows, so one swipe
+    // scrolls both hosts equally far.
+
+    func testFractionsAddUpToWholeLines() {
+        var scroll = RemoteScrollAccumulator()
+        XCTAssertEqual([0.4, 0.4, 0.4, 0.4, 0.4].map { scroll.add($0) }, [0, 0, 1, 0, 1])
+        XCTAssertEqual(scroll.add(2.5), 2)
+        XCTAssertEqual(scroll.add(0.5), 1)
+    }
+
+    func testTurningRoundDoesNotHaveToPayBackTheLeftover() {
+        var scroll = RemoteScrollAccumulator()
+        XCTAssertEqual(scroll.add(0.75), 0)
+        XCTAssertEqual(scroll.add(-1), -1)
+        XCTAssertEqual(scroll.add(-0.5), 0)
+        XCTAssertEqual(scroll.add(-0.5), -1)
+    }
+
+    func testAbsurdAndUnusableDeltasDoNotAccumulate() {
+        var scroll = RemoteScrollAccumulator()
+        XCTAssertEqual(scroll.add(0.5), 0)
+        XCTAssertEqual(scroll.add(.nan), 0)
+        XCTAssertEqual(scroll.add(.infinity), 0)
+        XCTAssertEqual(scroll.add(1_000_000), 120)
+        XCTAssertEqual(scroll.add(0.5), 1, "the half line from before is still owed")
+        _ = scroll.add(0.9)
+        scroll.reset()
+        XCTAssertEqual(scroll.add(0.5), 0)
+    }
 }

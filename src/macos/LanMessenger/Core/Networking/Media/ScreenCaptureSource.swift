@@ -133,7 +133,26 @@ struct CaptureRestartPolicy: Equatable {
     }
 }
 
-final class ScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+/// What a session needs from screen capture.
+///
+/// A seam rather than an abstraction: `ScreenCaptureSource` cannot start without
+/// the Screen Recording grant, and the bugs worth testing are in what a session
+/// does around `start()` — the viewer leaving while it is still suspended, a
+/// second viewer arriving while the first is watching.
+protocol RemoteCaptureSource: AnyObject {
+    var onFrame: ((CVPixelBuffer, UInt64) -> Void)? { get set }
+    var onRestarted: ((String) -> Void)? { get set }
+    var onSizeChanged: ((H264VideoDimensions) -> Void)? { get set }
+    var onFatalError: ((ScreenCaptureError) -> Void)? { get set }
+    var currentSize: H264VideoDimensions? { get }
+    /// The display being captured. A restart can move to another one.
+    var capturedDisplayID: CGDirectDisplayID? { get }
+    func start() async throws
+    func stop()
+}
+
+final class ScreenCaptureSource: NSObject, RemoteCaptureSource, SCStreamOutput, SCStreamDelegate,
+                                 @unchecked Sendable {
 
     /// Delivered on `frameQueue`, never on main.
     ///
@@ -180,6 +199,7 @@ final class ScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private var running = false
     private var restartAttempt = 0
     private var size: H264VideoDimensions?
+    private var displayID: CGDirectDisplayID?
     private var screenParametersObserver: NSObjectProtocol?
 
     init(configuration: ScreenCaptureConfiguration = ScreenCaptureConfiguration(),
@@ -201,6 +221,11 @@ final class ScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, @un
         return size
     }
 
+    var capturedDisplayID: CGDirectDisplayID? {
+        lock.lock(); defer { lock.unlock() }
+        return displayID
+    }
+
     var isRunning: Bool {
         lock.lock(); defer { lock.unlock() }
         return running
@@ -215,12 +240,15 @@ final class ScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     /// Installs a freshly started stream and reports whether the picture size
-    /// changed with it.
-    private func adopt(stream newStream: SCStream, size newSize: H264VideoDimensions) -> Bool {
+    /// changed with it, or nil if `stop()` was called while it was starting.
+    private func adopt(stream newStream: SCStream, size newSize: H264VideoDimensions,
+                       displayID newDisplayID: CGDirectDisplayID) -> Bool? {
         lock.lock(); defer { lock.unlock() }
+        guard running else { return nil }
         let changed = size != newSize
         stream = newStream
         size = newSize
+        displayID = newDisplayID
         return changed
     }
 
@@ -305,7 +333,14 @@ final class ScreenCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, @un
             throw ScreenCaptureError.streamFailed(error.localizedDescription)
         }
 
-        let sizeChanged = adopt(stream: stream, size: resolved)
+        // Starting takes real time, and `stop()` may have run in the middle of
+        // it. It found no stream to stop, so this one is ours to take down:
+        // adopting it would leave the screen being read after the session ended.
+        guard let sizeChanged = adopt(stream: stream, size: resolved,
+                                      displayID: display.displayID) else {
+            controlQueue.async { Self.tearDown(stream) }
+            throw ScreenCaptureError.streamFailed("stopped while starting")
+        }
 
         NetLogger.remote(event: "capture_started",
                          reason: "\(resolved.width)x\(resolved.height)@\(configuration.frameRate)")

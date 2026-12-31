@@ -215,6 +215,53 @@ final class VideoPipelineEndToEndTests: XCTestCase {
         XCTAssertGreaterThan(wired.receive.stats.keyframeRequests, 0)
     }
 
+    func testADroppedFrameIsRepairedWithoutTheViewerAsking() throws {
+        // The viewer cannot tell that a frame is missing. Everything it is given
+        // still decodes, on top of a picture that is no longer the right one, and
+        // the smear stayed until the encoder's next scheduled keyframe.
+        let dimensions = H264VideoDimensions(width: 320, height: 240)
+        let lock = NSLock()
+        var keyframes: [UInt64] = []
+        var dropped: Set<UInt64> = []
+        var submitted: [UInt64: XCTestExpectation] = [:]
+
+        let send = try VideoSendPipeline(dimensions: dimensions, bitrate: 2_000_000, frameRate: 30) { frame in
+            lock.lock(); defer { lock.unlock() }
+            if frame.keyframe { keyframes.append(frame.captureUs) }
+            submitted[frame.captureUs]?.fulfill()
+            return dropped.contains(frame.captureUs) ? .droppedStaleVideo(wasKeyframe: false) : .queued
+        }
+        defer { send.stop() }
+
+        func encode(_ index: UInt64, drop: Bool = false) throws {
+            let done = expectation(description: "frame \(index)")
+            lock.lock()
+            submitted[index * 33_333] = done
+            if drop { dropped.insert(index * 33_333) }
+            lock.unlock()
+            send.encode(pixelBuffer: try H264DecoderTests.makePixelBuffer(
+                seed: UInt8(index * 17 % 200), width: dimensions.width, height: dimensions.height),
+                captureUs: index * 33_333)
+            wait(for: [done], timeout: 10)
+            // The verdict is acted on just after it is given.
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+
+        try encode(1)
+        try encode(2, drop: true)
+        try encode(3)
+        XCTAssertEqual(keyframes, [1, 3].map { $0 * 33_333 }, "the dropped frame was never repaired")
+
+        // Still congested. One keyframe a second, however many are lost.
+        try encode(4, drop: true)
+        try encode(5, drop: true)
+        try encode(6)
+        XCTAssertEqual(keyframes.count, 2, "a slow link was answered with more keyframes")
+        Thread.sleep(forTimeInterval: KeyframeRequestLimiter.interval)
+        try encode(7)
+        XCTAssertEqual(keyframes.last, 7 * 33_333, "the later drops were forgotten")
+    }
+
     func testStatisticsAgreeAcrossTheWire() throws {
         let dimensions = H264VideoDimensions(width: 320, height: 240)
         let frameCount = 15

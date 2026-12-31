@@ -68,6 +68,23 @@ public class RemoteInviteCoordinatorTests
         /// can attach the instant it reads the accept, so the window must
         /// already be open when that frame goes out.
         public Dictionary<string, bool> WindowOpenWhenAccepted { get; } = [];
+        /// Whether we were ready to host when the accept went out.
+        public bool ArmedWhenAccepted { get; set; }
+
+        /// Leaves prompts open instead, for the test to answer in its own time.
+        public bool HoldsPrompts { get; set; }
+        public Dictionary<string, Action<RemoteConsentOutcome>> OpenPrompts { get; } = [];
+        /// Answers a held prompt the way the window does: once.
+        public void Answer(string sessionId, RemoteConsentOutcome outcome)
+        {
+            if (OpenPrompts.Remove(sessionId, out var answer)) answer(outcome);
+        }
+
+        /// Leaves the attach connecting, for the test to finish.
+        public bool HoldsAttach { get; set; }
+        public Action<object?>? FinishAttach { get; set; }
+        /// Whether something else is using the one session there is.
+        public bool IsLive { get; set; }
 
         public List<string> DecodedTypes() => Decoded("type");
         public List<string> DecodedReasons() => Decoded("reason");
@@ -114,27 +131,31 @@ public class RemoteInviteCoordinatorTests
                     {
                         recorder.WindowOpenWhenAccepted[id.GetString()!] =
                             registry.HasWindow(id.GetString()!);
+                        recorder.ArmedWhenAccepted = recorder.HostingArmed.Count == 1;
                     }
                 }
             },
-            AttachOutbound = (ip, _) =>
+            AttachOutbound = (ip, _, completion) =>
             {
                 recorder.AttachCalls++;
                 recorder.AttachAddresses.Add(ip);
-                return null;
+                if (recorder.HoldsAttach) recorder.FinishAttach = completion;
+                else completion(null);
             },
             OwnPublicKeyB64 = () => peers.LocalKeyB64,
             OwnUsername = () => "Dell",
             PrivateKey = () => peers.LocalPrivate,
             Mode = () => mode,
             Contacts = () => saved,
-            HasLiveSession = () => hasLiveSession,
+            HasLiveSession = () => hasLiveSession || recorder.IsLive,
             Registry = () => registry,
             PresentConsent = (request, onOutcome) =>
             {
                 recorder.Prompts.Add(request);
-                onOutcome(recorder.ConsentAnswer);
+                if (recorder.HoldsPrompts) recorder.OpenPrompts[request.SessionId] = onOutcome;
+                else onOutcome(recorder.ConsentAnswer);
             },
+            DismissConsent = id => recorder.Answer(id, RemoteConsentOutcome.Declined()),
             StartViewing = (name, ip, _) => recorder.ViewingStarts.Add((name, ip)),
             ArmHosting = (id, name, ip) => recorder.HostingArmed.Add((id, name, ip)),
         };
@@ -279,6 +300,8 @@ public class RemoteInviteCoordinatorTests
         Assert.IsTrue(recorder.WindowOpenWhenAccepted.TryGetValue(invite.SessionId, out bool open)
                       && open,
             "the accept window must exist before the accept goes out");
+        Assert.IsTrue(recorder.ArmedWhenAccepted,
+            "their attach is handled on another thread, and one that finds nothing armed is refused");
     }
 
     [TestMethod]
@@ -296,6 +319,140 @@ public class RemoteInviteCoordinatorTests
         Assert.AreEqual(1, recorder.HostingArmed.Count);
         Assert.AreEqual(invite.SessionId, recorder.HostingArmed[0].SessionId);
         Assert.AreEqual(0, recorder.ViewingStarts.Count);
+    }
+
+    // ---- A prompt nobody is waiting on --------------------------------------
+
+    private static RemoteControlPacket MakeEnd(string sessionId, string key) => new()
+    {
+        Type = "remote_end", SessionId = sessionId, Sender = "Mac",
+        SenderPublicKeyB64 = key, Port = 54232, Reason = "user_stopped",
+    };
+
+    [TestMethod]
+    public void ACancelledInviteTakesItsPromptDown()
+    {
+        // The prompt used to stay for its full 45 seconds, and Allow then opened
+        // a window for somebody who had long since stopped waiting.
+        using var peers = new Peers();
+        var recorder = new Recorder { HoldsPrompts = true };
+        var coordinator = MakeCoordinator(peers, recorder);
+        var invite = MakeInvite(peers);
+        coordinator.HandleInvite(invite, "10.0.0.9");
+
+        // Anyone can read a session id off the network and send this.
+        coordinator.HandleEnd(MakeEnd(invite.SessionId, peers.RemoteKeyB64), "10.0.0.66");
+        coordinator.HandleEnd(MakeEnd(invite.SessionId, "somebody else"), "10.0.0.9");
+        Assert.AreEqual(1, recorder.OpenPrompts.Count, "a stranger closed the prompt");
+
+        coordinator.HandleEnd(MakeEnd(invite.SessionId, peers.RemoteKeyB64), "10.0.0.9");
+        Assert.AreEqual(0, recorder.OpenPrompts.Count);
+        Assert.AreEqual(0, recorder.Sent.Count, "there is nobody left to decline to");
+    }
+
+    [TestMethod]
+    public void ANewerInviteReplacesThatPeersOlderPrompt()
+    {
+        using var peers = new Peers();
+        var recorder = new Recorder { HoldsPrompts = true };
+        var coordinator = MakeCoordinator(peers, recorder);
+        var first = MakeInvite(peers);
+        var second = MakeInvite(peers);
+        coordinator.HandleInvite(first, "10.0.0.9");
+        coordinator.HandleInvite(second, "10.0.0.9");
+        coordinator.HandleInvite(second, "10.0.0.9");
+
+        Assert.AreEqual(2, recorder.Prompts.Count);
+        CollectionAssert.AreEqual(new[] { second.SessionId }, recorder.OpenPrompts.Keys.ToList());
+        recorder.Answer(second.SessionId, RemoteConsentOutcome.Accepted);
+        CollectionAssert.AreEqual(new[] { "remote_accept" }, recorder.DecodedTypes());
+    }
+
+    [TestMethod]
+    public void AllowIsRefusedWhenASessionStartedWhileThePromptWasUp()
+    {
+        // Two prompts up at once, both allowed. Judging only the invite let the
+        // second viewer in on top of the first.
+        using var peers = new Peers();
+        var recorder = new Recorder { HoldsPrompts = true };
+        var registry = new RemoteSessionRegistry();
+        var coordinator = MakeCoordinator(peers, recorder, registry: registry);
+        var invite = MakeInvite(peers);
+        coordinator.HandleInvite(invite, "10.0.0.9");
+
+        recorder.IsLive = true;
+        recorder.Answer(invite.SessionId, RemoteConsentOutcome.Accepted);
+
+        CollectionAssert.AreEqual(new[] { "busy" }, recorder.DecodedReasons());
+        Assert.IsFalse(registry.HasWindow(invite.SessionId));
+        Assert.AreEqual(0, recorder.HostingArmed.Count);
+    }
+
+    // ---- Connecting --------------------------------------------------------
+
+    private sealed class FakeConnection : IDisposable
+    {
+        public bool IsClosed { get; private set; }
+        public void Dispose() => IsClosed = true;
+    }
+
+    /// <summary>An invite the peer has accepted, stopped where the connection is being made.</summary>
+    private static RemoteInviteCoordinator Connecting(Peers peers, Recorder recorder)
+    {
+        recorder.HoldsAttach = true;
+        var coordinator = MakeCoordinator(peers, recorder);
+        coordinator.Invite(peers.RemoteKeyB64, "10.0.0.9", "Mac");
+        string sessionId = coordinator.PendingSessionId!;
+        var sealed_ = MakeInvite(peers, sessionId);
+        var accept = new RemoteSessionPacket
+        {
+            Type = "remote_accept", SessionId = sessionId, Sender = "Mac",
+            SenderPublicKeyB64 = peers.RemoteKeyB64, Port = 54232,
+            Nonce = sealed_.Nonce, Ciphertext = sealed_.Ciphertext,
+        };
+        coordinator.HandleAccept(accept, "10.0.0.9");
+        // The same answer again must not dial twice.
+        coordinator.HandleAccept(accept, "10.0.0.9");
+        Assert.AreEqual(1, recorder.AttachCalls);
+        Assert.IsTrue(coordinator.HasInviteInFlight, "still busy with this while it connects");
+        return coordinator;
+    }
+
+    [TestMethod]
+    public void AConnectionThatArrivesAfterCancellingIsClosed()
+    {
+        using var peers = new Peers();
+        var recorder = new Recorder();
+        Connecting(peers, recorder).CancelInvite();
+
+        var connection = new FakeConnection();
+        recorder.FinishAttach!(connection);
+        Assert.AreEqual(0, recorder.ViewingStarts.Count, "a cancelled session opened anyway");
+        Assert.IsTrue(connection.IsClosed, "the connection was left open");
+    }
+
+    [TestMethod]
+    public void AFailedConnectionSaysSoAndFreesTheButton()
+    {
+        using var peers = new Peers();
+        var recorder = new Recorder();
+        var coordinator = Connecting(peers, recorder);
+        recorder.FinishAttach!(null);
+        Assert.AreEqual("Could not reach Mac.", recorder.Statuses[^1]);
+        Assert.IsFalse(coordinator.HasInviteInFlight);
+    }
+
+    [TestMethod]
+    public void AConnectionThatSucceedsOpensTheViewer()
+    {
+        using var peers = new Peers();
+        var recorder = new Recorder();
+        var coordinator = Connecting(peers, recorder);
+        var connection = new FakeConnection();
+        recorder.FinishAttach!(connection);
+        Assert.AreEqual(1, recorder.ViewingStarts.Count);
+        Assert.IsFalse(connection.IsClosed);
+        Assert.IsFalse(coordinator.HasInviteInFlight);
     }
 
     // ---- Initiator ---------------------------------------------------------

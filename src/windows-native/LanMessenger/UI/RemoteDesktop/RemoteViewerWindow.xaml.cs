@@ -36,7 +36,7 @@ namespace LanMessenger.UI.RemoteDesktop;
 // per-pixel work, and on the UI thread it decides the display rate for the
 // whole app rather than just for this window.
 
-public sealed partial class RemoteViewerWindow : Window, IVideoPresenter
+public sealed partial class RemoteViewerWindow : Window, IRemoteViewer
 {
     private readonly DispatcherQueue _dispatcher;
     private WriteableBitmap? _bitmap;
@@ -93,6 +93,12 @@ public sealed partial class RemoteViewerWindow : Window, IVideoPresenter
         // wrote, which is not the half the user is looking at.
         Microsoft.UI.Xaml.Media.CompositionTarget.Rendering += OnComposited;
 
+        // Another app has the keyboard now, so the releases go to it.
+        Activated += (_, e) =>
+        {
+            if (e.WindowActivationState == WindowActivationState.Deactivated) ReleaseHeldInput();
+        };
+
         Closed += (_, _) =>
         {
             _closed = true;
@@ -123,7 +129,7 @@ public sealed partial class RemoteViewerWindow : Window, IVideoPresenter
     public Action? OnRequestControl { get; set; }
 
     private bool _capturing;
-    private readonly HashSet<ushort> _heldUsages = [];
+    private readonly RemoteHeldInput _held = new();
 
     /// <summary>True only while the host has granted control.</summary>
     public bool IsCapturing
@@ -134,7 +140,7 @@ public sealed partial class RemoteViewerWindow : Window, IVideoPresenter
             if (_capturing == value) return;
             _capturing = value;
             if (value) InputSurface.Focus(FocusState.Programmatic);
-            else ReleaseHeldKeys();
+            else ReleaseHeldInput();
             UpdateControlButton();
         }
     }
@@ -156,53 +162,86 @@ public sealed partial class RemoteViewerWindow : Window, IVideoPresenter
     /// bar — which is not a click at the edge of the remote screen, and
     /// pretending otherwise puts the pointer where the user did not aim.
     /// </summary>
-    private (float X, float Y)? Normalized(PointerRoutedEventArgs e)
+    private RemoteHeldInput.Point? Normalized(PointerRoutedEventArgs e)
     {
         var point = e.GetCurrentPoint(InputSurface).Position;
         var rect = VideoRect();
         if (rect.Width <= 0 || rect.Height <= 0) return null;
         if (point.X < rect.Left || point.X > rect.Right
             || point.Y < rect.Top || point.Y > rect.Bottom) return null;
+        return Nearest(e);
+    }
 
-        return ((float)((point.X - rect.Left) / rect.Width),
-                (float)((point.Y - rect.Top) / rect.Height));
+    /// <summary>The same, moved to the edge of the picture. For releases only.</summary>
+    private RemoteHeldInput.Point Nearest(PointerRoutedEventArgs e)
+    {
+        var point = e.GetCurrentPoint(InputSurface).Position;
+        var rect = VideoRect();
+        if (rect.Width <= 0 || rect.Height <= 0) return new(0.5f, 0.5f);
+        return new((float)Math.Clamp((point.X - rect.Left) / rect.Width, 0, 1),
+                   (float)Math.Clamp((point.Y - rect.Top) / rect.Height, 0, 1));
     }
 
     private void Surface_PointerMoved(object sender, PointerRoutedEventArgs e)
     {
-        if (!_capturing || Normalized(e) is not { } p) return;
-        OnInput?.Invoke([RemoteInputRecord.PointerMove(p.X, p.Y)]);
+        if (!_capturing) return;
+        // A second button pressed or let go while the first is down arrives here,
+        // not as a press or a release.
+        SyncButtons(e);
+        Send(_held.Move(Normalized(e)));
     }
 
     private void Surface_PointerPressed(object sender, PointerRoutedEventArgs e)
     {
-        if (!_capturing || Normalized(e) is not { } p) return;
-        InputSurface.CapturePointer(e.Pointer);
-        var properties = e.GetCurrentPoint(InputSurface).Properties;
-        var button = properties.IsRightButtonPressed ? RemotePointerButton.Right
-                   : properties.IsMiddleButtonPressed ? RemotePointerButton.Middle
-                   : RemotePointerButton.Left;
-        OnInput?.Invoke([RemoteInputRecord.PointerButton(button, true, p.X, p.Y)]);
+        if (!_capturing) return;
+        SyncButtons(e);
+        // Keeps the release coming here when the pointer has left the window.
+        if (_held.HoldsButtons) InputSurface.CapturePointer(e.Pointer);
     }
 
     private void Surface_PointerReleased(object sender, PointerRoutedEventArgs e)
     {
-        if (!_capturing || Normalized(e) is not { } p) return;
+        if (!_capturing) return;
+        // Before letting go of the capture, which raises CaptureLost.
+        SyncButtons(e);
         InputSurface.ReleasePointerCapture(e.Pointer);
-        var update = e.GetCurrentPoint(InputSurface).Properties.PointerUpdateKind;
-        var button = update == PointerUpdateKind.RightButtonReleased ? RemotePointerButton.Right
-                   : update == PointerUpdateKind.MiddleButtonReleased ? RemotePointerButton.Middle
-                   : RemotePointerButton.Left;
-        OnInput?.Invoke([RemoteInputRecord.PointerButton(button, false, p.X, p.Y)]);
+    }
+
+    /// The pointer was taken away — a dialog, a touch turned into a gesture —
+    /// and its release will never arrive.
+    private void Surface_PointerLost(object sender, PointerRoutedEventArgs e) =>
+        Send(_held.ReleaseButtons());
+
+    private void Surface_LostFocus(object sender, RoutedEventArgs e) => ReleaseHeldInput();
+
+    private void SyncButtons(PointerRoutedEventArgs e)
+    {
+        var properties = e.GetCurrentPoint(InputSurface).Properties;
+        var pressed = new List<RemotePointerButton>(3);
+        if (properties.IsLeftButtonPressed) pressed.Add(RemotePointerButton.Left);
+        if (properties.IsRightButtonPressed) pressed.Add(RemotePointerButton.Right);
+        if (properties.IsMiddleButtonPressed) pressed.Add(RemotePointerButton.Middle);
+        Send(_held.SyncButtons(pressed, Normalized(e), Nearest(e)));
+    }
+
+    private void Send(IReadOnlyList<RemoteInputRecord> records)
+    {
+        if (records.Count > 0) OnInput?.Invoke(records);
     }
 
     private void Surface_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
         if (!_capturing || Normalized(e) is not { } p) return;
         // WHEEL_DELTA is one notch; the wire carries lines.
-        int delta = e.GetCurrentPoint(InputSurface).Properties.MouseWheelDelta;
+        var properties = e.GetCurrentPoint(InputSurface).Properties;
+        int delta = properties.MouseWheelDelta;
         if (delta == 0) return;
-        OnInput?.Invoke([RemoteInputRecord.PointerScroll(0, delta / 120f, p.X, p.Y)]);
+        float lines = delta / 120f;
+        // A tilt wheel counts up to the right, and dx on the wire counts up to
+        // the left. See PROTOCOL.md → Scroll Direction.
+        OnInput?.Invoke([properties.IsHorizontalMouseWheel
+            ? RemoteInputRecord.PointerScroll(-lines, 0, p.X, p.Y)
+            : RemoteInputRecord.PointerScroll(0, lines, p.X, p.Y)]);
     }
 
     private void Surface_KeyDown(object sender, KeyRoutedEventArgs e) => ForwardKey(e, true);
@@ -235,8 +274,7 @@ public sealed partial class RemoteViewerWindow : Window, IVideoPresenter
             return;
         }
 
-        if (down) _heldUsages.Add(usage); else _heldUsages.Remove(usage);
-        OnInput?.Invoke([RemoteInputRecord.Key(usage, down, e.KeyStatus.WasKeyDown, modifiers)]);
+        Send(_held.Key(usage, down, e.KeyStatus.WasKeyDown, modifiers));
     }
 
     private static RemoteInputModifiers CurrentModifiers()
@@ -260,17 +298,14 @@ public sealed partial class RemoteViewerWindow : Window, IVideoPresenter
     /// <remarks>
     /// Releasing a key outside the window means we never see the key-up, so we
     /// never send one, and the host is left holding it. Called when capture
-    /// stops, when focus leaves, and at teardown.
+    /// stops and whenever focus leaves, for this window or for another app.
     /// </remarks>
-    private void ReleaseHeldKeys()
+    private void ReleaseHeldInput()
     {
-        if (_heldUsages.Count == 0) return;
-        var records = _heldUsages
-            .Select(u => RemoteInputRecord.Key(u, false, false, RemoteInputModifiers.None))
-            .ToList();
-        _heldUsages.Clear();
+        var records = _held.ReleaseAll();
+        if (records.Count == 0) return;
         OnInput?.Invoke(records);
-        LanLogger.Remote("input_released", reason: $"{records.Count} key(s) lifted by the viewer");
+        LanLogger.Remote("input_released", reason: $"{records.Count} held input(s) lifted by the viewer");
     }
 
     private void UpdateControlButton()

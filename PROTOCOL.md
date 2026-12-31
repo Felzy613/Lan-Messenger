@@ -557,6 +557,10 @@ An invite from a peer that is not a saved contact must be dropped without a
 prompt. An invite arriving while the receiver already has a live or pending
 session with that peer must be declined with `reason: "busy"`.
 
+"Live or pending" is judged again when the user presses Allow, not only when the
+invite arrives: a second prompt can be answered while the first one's session is
+running. A client shares one session at a time, with one peer.
+
 ### remote_accept
 
 Grants a `remote_invite`. The sender of this packet is the **responder** — the
@@ -640,6 +644,11 @@ when the media channel is what broke.
 
 `remote_end` is never queued for offline delivery and never goes through the
 cloud relay. A session that is not live has nothing to end.
+
+An inviter that gives up sends `remote_end` for a session the receiver may still
+be asking its user about. The receiver closes that prompt and sends nothing back.
+The packet is not encrypted, so it closes a prompt only when both the key and the
+source address are the ones the invite came from.
 
 ### media_attach
 
@@ -1268,6 +1277,10 @@ timeout that ordinary JSON connections use; it has its own keepalive.
 The host must reject a `media_attach` that does not match an accept window it
 opened, and must allow only one in-flight session per peer.
 
+A host that is already sharing refuses a second channel by closing it, and must do
+so before touching anything that belongs to the first. If the channel closes while
+capture is still starting, capture must not start.
+
 ### Media Framing
 
 The media channel is binary, multiplexed, and shaped like a datagram so a future
@@ -1457,7 +1470,7 @@ encrypted like any other media payload.
 | `hello` | host → viewer | Key confirmation; carries `transcript_b64` |
 | `hello_ack` | viewer → host | Confirms match; session becomes live |
 | `video_config` | host → viewer | `width`, `height`, `scale`, `display_id`, `codec` |
-| `keyframe_request` | viewer → host | Ask for an IDR now |
+| `keyframe_request` | viewer → host | Ask for an IDR now. At most one a second |
 | `control_request` | viewer → host | Ask to escalate from viewing to control |
 | `control_grant` | host → viewer | Input accepted; input sub-channel armed |
 | `control_revoke` | host → viewer | Input withdrawn; viewer must stop sending |
@@ -1511,6 +1524,20 @@ answers costs the requester nothing but the estimate.
 resolution or display change — the viewer needs dimensions to lay out and to map
 input coordinates, and it has no other source for them.
 
+A viewer sends `keyframe_request` when its decoder has lost the picture. It must
+limit itself to one a second, and a request that falls inside that second is
+delayed rather than dropped: a decoder asks once per stall and does not ask again.
+A host that threw away an encoded video frame repairs the picture itself, with a
+keyframe under the same limit, because every later frame was predicted from the
+missing one and the viewer has no way to know. A host whose screen is still should
+encode its last picture again for a keyframe rather than wait for a change.
+
+`control_revoke` ends control and not the session. The host stops acting on input
+**before** it lifts what the viewer was holding, so nothing pressed in between is
+left down. A `control_request` from a viewer that already has control, or while a
+prompt for the same session is open, does not open another prompt. An answer
+applies only to the session its prompt was opened for.
+
 Encoding rules, normative because the two platforms hand-roll them:
 
 - Keys are written in **sorted order**, and `/` and non-ASCII characters are
@@ -1535,7 +1562,8 @@ Encoding rules, normative because the two platforms hand-roll them:
 `host_state` is what turns an inexplicable frozen image into an explanation. A
 Windows host cannot capture or drive the secure desktop, and cannot inject into
 a focused elevated window; when either is true it says so, and the viewer shows
-a banner instead of a mystery.
+a banner instead of a mystery. It is sent when a value changes, not repeatedly,
+and sent again with the value false when the condition ends.
 
 ### Input Sub-Channel
 
@@ -1594,10 +1622,55 @@ alone, before interpreting anything a viewer sent.
   `0x08` meta (Command/Windows), `0x10` caps lock. Unknown bits are ignored.
 - `text` carries at most 1024 bytes. Longer strings are split by the viewer.
 - Scroll deltas are in lines, not pixels or device units, and a host clamps them.
+  Their signs are in [Scroll Direction](#scroll-direction).
 
 A record whose length does not match its type exactly is dropped and the rest of
 the frame with it — a partial record cannot be safely resynchronized, and the
 next frame arrives in milliseconds.
+
+#### Scroll Direction
+
+**`dy > 0` scrolls up, towards the top of the document. `dx > 0` scrolls left.**
+These are the signs AppKit reports, and what every released viewer already sends,
+so a host converts to its own operating system's signs and a viewer converts from
+its own.
+
+| | vertical | horizontal |
+|---|---|---|
+| macOS viewer | `scrollingDeltaY`, unchanged | `scrollingDeltaX`, unchanged |
+| Windows viewer | wheel delta / 120, unchanged (positive is away from the user) | tilt delta / 120, **negated** (positive is right) |
+| macOS host | `CGEvent` wheel 1, unchanged | `CGEvent` wheel 2, unchanged |
+| Windows host | `MOUSEEVENTF_WHEEL`, unchanged | `MOUSEEVENTF_HWHEEL`, **negated** |
+
+| viewer → host | result |
+|---|---|
+| macOS → macOS, Windows → macOS | correct in every release |
+| macOS → Windows, Windows → Windows | correct in hosts after 2.2.5. 2.2.5 and earlier reverse both axes, whatever the viewer is |
+
+A viewer must not compensate for an old Windows host: it cannot tell which one it
+has, and the correction would reverse a new one.
+
+"Natural scrolling" is the viewer's own setting and is already in the delta its
+operating system reports. A host adds nothing for it.
+
+Trackpads report fractions of a line. **A host must add up what is left after
+rounding and carry it to the next record**, separately for each axis, and drop it
+when the direction changes. Rounding each record by itself turns slow scrolling
+into no scrolling at all.
+
+#### Held Keys And Buttons
+
+A viewer sends the release of everything it has pressed when its window loses
+focus, when the pointer capture is lost, on `control_revoke`, and when it closes.
+
+A press in the letterbox bars is not a press on the remote machine and is not
+sent. **A release is always sent**, wherever the pointer is, at the nearest point
+of the picture: the button went down on the remote machine and nothing else will
+bring it up.
+
+A host lifts every key **and every button** a viewer left down, on
+`control_revoke` and on every way a session can end. It must not depend on the
+viewer for this, because the viewer may be the thing that crashed.
 
 Some combinations can never be captured by the viewer because its own operating
 system consumes them first — Cmd+Tab, Cmd+Space, Ctrl+Alt+Del, Win+L. These are

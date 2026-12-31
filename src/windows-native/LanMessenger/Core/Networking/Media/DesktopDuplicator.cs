@@ -23,12 +23,19 @@ namespace LanMessenger.Core.Networking.Media;
 //   WAIT_TIMEOUT   (0x887A0027) nothing changed. Normal. Try again.
 //   ACCESS_LOST    (0x887A0026) desktop switch or mode change. Full
 //                               re-enumeration, not just a re-acquire.
-//   ACCESS_DENIED  (0x887A002B) the secure desktop is up — a UAC prompt or the
-//                               lock screen. Persists. Back off and retry; this
-//                               is also what host_state reports to the viewer.
+//   ACCESS_DENIED  (0x887A002B, or E_ACCESSDENIED 0x80070005 from
+//                               DuplicateOutput) the secure desktop is up — a
+//                               UAC prompt or the lock screen. Persists. Back
+//                               off and retry; this is also what host_state
+//                               reports to the viewer.
 //   UNSUPPORTED    (0x887A0004) the device was created on the wrong adapter for
 //                               this output. CaptureTargetSelector exists to
 //                               make this unreachable.
+//
+// Rebuilding can fail too, and during a UAC prompt it always does: ACCESS_LOST
+// arrives as the secure desktop comes up, and DuplicateOutput is then refused
+// until it goes. So a failure here only reports Lost. The capture loop owns the
+// retries, their pacing and the decision to give up — see CaptureRecovery.
 //
 // The pointer is the other asymmetry with macOS. ScreenCaptureKit composites the
 // cursor into the frame when asked; Desktop Duplication excludes it and hands
@@ -47,49 +54,89 @@ public sealed class CapturedFrame
     public required int Stride { get; init; }
     public required ulong CaptureUs { get; init; }
 
+    /// The same picture with a new timestamp, for a screen that has not changed
+    /// since. Shares the buffer.
+    public CapturedFrame At(ulong captureUs) => new()
+    {
+        Nv12 = Nv12, Width = Width, Height = Height, Stride = Stride, CaptureUs = captureUs,
+    };
+
     // Nv12 above is a shared buffer, reused for every frame, and is valid only
-    // until the next TryCapture. The capture loop hands it straight to the
-    // encoder, which copies it into an MF sample before returning.
+    // until the next picture is converted. The encoder copies it into an MF
+    // sample before returning, and the capture loop offers it again only while
+    // it is still the last one.
 }
 
-public sealed class DesktopDuplicator : IDisposable
+public sealed class DesktopDuplicator : IRemoteCaptureSource
 {
     private const int DXGI_ERROR_WAIT_TIMEOUT  = unchecked((int)0x887A0027);
     private const int DXGI_ERROR_ACCESS_LOST   = unchecked((int)0x887A0026);
     private const int DXGI_ERROR_ACCESS_DENIED = unchecked((int)0x887A002B);
-    private const int DXGI_ERROR_UNSUPPORTED   = unchecked((int)0x887A0004);
+    private const int E_ACCESSDENIED           = unchecked((int)0x80070005);
 
     private ID3D11Device? _device;
     private ID3D11DeviceContext? _context;
     private IDXGIOutputDuplication? _duplication;
-    private ID3D11Texture2D? _staging;
     private ColorConverter? _converter;
+    /// The last picture that arrived before its slot, on the GPU. Copying one
+    /// there is cheap; converting it is not, which is the point of waiting.
+    private ID3D11Texture2D? _kept;
+    private bool _hasKept;
+    private ulong _keptCaptureUs;
 
     private readonly string? _preferredDisplay;
     private CaptureTarget? _target;
-    private int _width, _height;
+    private volatile CaptureSurface _surface = new(0, 0, 0, 0);
 
     /// True while the secure desktop is up. Surfaced to the viewer as
     /// host_state rather than left as a frozen picture with no explanation.
     public bool SecureDesktopActive { get; private set; }
 
-    public int Width => _width;
-    public int Height => _height;
+    public string LastFailure { get; private set; } = "";
 
-    /// <summary>Where the captured display starts on the virtual desktop.</summary>
+    /// <summary>What is being captured, and where it starts on the virtual desktop.</summary>
     /// <remarks>
-    /// Zero for a single-monitor machine, and for the primary display of most
-    /// multi-monitor ones — which is exactly why assuming zero survives testing
-    /// and then puts the pointer on the wrong monitor at somebody else's desk.
+    /// The origin is zero for a single-monitor machine, and for the primary
+    /// display of most multi-monitor ones — which is exactly why assuming zero
+    /// survives testing and then puts the pointer on the wrong monitor at
+    /// somebody else's desk. All of it can change when the display does.
     /// </remarks>
-    public int OriginX { get; private set; }
-    public int OriginY { get; private set; }
+    public CaptureSurface Surface => _surface;
     public string DisplayName => _target?.Output.DeviceName ?? "";
 
     public DesktopDuplicator(string? preferredDisplay = null)
     {
         _preferredDisplay = preferredDisplay;
-        Start();
+        try { Start(); }
+        catch { Release(); throw; }
+        LanLogger.Remote("capture_started",
+            reason: $"{DisplayName} {_surface.Width}x{_surface.Height} at ({_surface.X},{_surface.Y}) "
+                  + $"adapter={_target?.Adapter.Description}");
+    }
+
+    /// <summary>One attempt to get the desktop back. The caller paces these.</summary>
+    public bool TryRecover()
+    {
+        try
+        {
+            Start();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            // Nothing half-built is left behind to be mistaken for a working one.
+            Release();
+            NoteLost(ex is SharpGenException sharp ? sharp.ResultCode.Code : 0, ex.Message);
+            return false;
+        }
+    }
+
+    private void NoteLost(int code, string detail)
+    {
+        LastFailure = code == 0 ? detail : $"0x{code:X8}";
+        if (code is DXGI_ERROR_ACCESS_DENIED or E_ACCESSDENIED) SecureDesktopActive = true;
+        // ACCESS_LOST says the desktop changed, not which one is up now.
+        else if (code != DXGI_ERROR_ACCESS_LOST) SecureDesktopActive = false;
     }
 
     /// Builds the device and duplication. Also the recovery path: ACCESS_LOST
@@ -151,6 +198,7 @@ public sealed class DesktopDuplicator : IDisposable
             }
             if (output is null) throw new DesktopCaptureException("the output vanished");
 
+            int originX, originY;
             using (output)
             using (var output1 = output.QueryInterface<IDXGIOutput1>())
             {
@@ -159,21 +207,17 @@ public sealed class DesktopDuplicator : IDisposable
                 // the shared display", and turning that into a virtual-desktop
                 // pixel is impossible without knowing where the display starts.
                 var coordinates = output.Description.DesktopCoordinates;
-                OriginX = coordinates.Left;
-                OriginY = coordinates.Top;
+                originX = coordinates.Left;
+                originY = coordinates.Top;
 
                 _duplication = output1.DuplicateOutput(device);
             }
 
             var bounds = target.Output;
-            _width = bounds.Width;
-            _height = bounds.Height;
+            _converter = new ColorConverter(_device!, _context!, bounds.Width, bounds.Height);
+            // Last, and all at once: until now the old one is still the truth.
+            _surface = new CaptureSurface(originX, originY, bounds.Width, bounds.Height);
         }
-
-        _converter = new ColorConverter(_device!, _context!, _width, _height);
-        LanLogger.Remote("capture_started",
-            reason: $"{DisplayName} {_width}x{_height} at ({OriginX},{OriginY}) "
-                  + $"adapter={target.Adapter.Description}");
     }
 
     private static List<GpuAdapterInfo> EnumerateAdapters()
@@ -224,11 +268,6 @@ public sealed class DesktopDuplicator : IDisposable
         return displays;
     }
 
-    /// Tries to acquire one frame.
-    ///
-    /// Returns null when nothing changed, which is the ordinary case and must
-    /// not be treated as failure. `timeoutMs` bounds the wait so the caller's
-    /// loop stays responsive to a stop request.
     /// Desktop frames the compositor produced since we last asked. Anything
     /// above 1 is screen updates we are not sending — the cost of pacing.
     public uint AccumulatedFrames { get; private set; }
@@ -243,22 +282,31 @@ public sealed class DesktopDuplicator : IDisposable
     /// cannot make its slot.
     public ulong ConvertUs { get; private set; }
 
+    public string StatsSummary =>
+        $"accum={AccumulatedFrames} age_ms={FrameAgeUs / 1000} convert_us={ConvertUs}";
+
     private static ulong NowUs() =>
         (ulong)(Stopwatch.GetTimestamp() / (Stopwatch.Frequency / 1_000_000L));
 
     /// Acquires the next desktop frame.
     ///
-    /// `convert: false` acquires and immediately releases without the colour
-    /// conversion. That is how the capture loop paces itself: duplication has
-    /// to be drained either way — a frame that is not released blocks the next
-    /// acquire — so the choice is not whether to take the frame but whether to
-    /// pay for it. The conversion is the expensive half.
-    public CapturedFrame? TryCapture(int timeoutMs = 100, bool convert = true)
+    /// Unchanged is the ordinary case and must not be treated as failure.
+    /// `timeoutMs` bounds the wait so the caller's loop stays responsive to a
+    /// stop request.
+    ///
+    /// Whether to pay for the colour conversion is decided by `due`, after the
+    /// frame has arrived. Duplication has to be drained either way — a frame
+    /// that is not released blocks the next acquire — and the conversion is the
+    /// expensive half. A frame that is not due is kept on the GPU, never thrown
+    /// away: it may be the last one for minutes.
+    public CaptureOutcome TryCapture(int timeoutMs, Func<bool> due, out CapturedFrame? frame)
     {
+        frame = null;
         var duplication = _duplication;
-        if (duplication is null) return null;
+        if (duplication is null) return CaptureOutcome.Lost;
 
         IDXGIResource? resource = null;
+        bool acquired = false;
         try
         {
             var hr = duplication.AcquireNextFrame((uint)timeoutMs, out var info, out resource);
@@ -266,34 +314,18 @@ public sealed class DesktopDuplicator : IDisposable
             if (hr.Code == DXGI_ERROR_WAIT_TIMEOUT)
             {
                 // Nothing changed. Not an error, not a dropped frame.
-                return null;
+                return CaptureOutcome.Unchanged;
             }
-            if (hr.Code == DXGI_ERROR_ACCESS_LOST)
+            if (hr.Failure)
             {
-                LanLogger.Remote("capture_stopped", reason: "ACCESS_LOST — re-enumerating");
-                Start();
-                return null;
+                // Whatever it was, this duplication is finished: every failure
+                // other than a timeout repeats until it is built again.
+                NoteLost(hr.Code, "");
+                return CaptureOutcome.Lost;
             }
-            if (hr.Code == DXGI_ERROR_ACCESS_DENIED)
-            {
-                // The secure desktop: a UAC prompt or the lock screen. A
-                // user-mode process cannot capture it, and saying so is the
-                // whole point of host_state.
-                if (!SecureDesktopActive)
-                {
-                    SecureDesktopActive = true;
-                    LanLogger.Remote("host_state", reason: "secure_desktop");
-                }
-                return null;
-            }
-            if (hr.Code == DXGI_ERROR_UNSUPPORTED)
-            {
-                throw new DesktopCaptureException(
-                    "DXGI_ERROR_UNSUPPORTED — the device is on the wrong adapter for this output");
-            }
-            if (hr.Failure || resource is null) return null;
-
+            acquired = true;
             SecureDesktopActive = false;
+            if (resource is null) return CaptureOutcome.Unchanged;
 
             // The compositor's own timestamp for this desktop frame, not the
             // moment we got round to collecting it.
@@ -312,45 +344,92 @@ public sealed class DesktopDuplicator : IDisposable
                 ? (ulong)(info.LastPresentTime / (Stopwatch.Frequency / 1_000_000L))
                 : NowUs();
             AccumulatedFrames = info.AccumulatedFrames;
-            ulong acquiredAt = NowUs();
-            FrameAgeUs = acquiredAt - captureUs;
-
-            // Drained but not paid for. The finally block releases it.
-            if (!convert) return null;
+            FrameAgeUs = NowUs() - captureUs;
 
             using var texture = resource.QueryInterface<ID3D11Texture2D>();
-            var nv12 = _converter!.Convert(texture, out int stride);
-            if (nv12 is null) return null;
-            // From acquire, not from the frame's own timestamp — otherwise this
-            // silently includes the frame's age and reads three times too high.
-            ConvertUs = NowUs() - acquiredAt;
-
-            return new CapturedFrame
+            if (!due())
             {
-                Nv12 = nv12, Width = _width, Height = _height, Stride = stride,
-                // The host clock in microseconds, carried verbatim into the
-                // media frame header. Taken at acquire rather than at delivery:
-                // the difference is the time the frame spent being converted,
-                // which is exactly the latency the measurement exists to catch.
-                CaptureUs = captureUs,
-            };
+                // Zero means only the pointer moved, and the pointer is not in
+                // the picture: whatever is owed or was sent is still right.
+                if (info.LastPresentTime == 0) return CaptureOutcome.Unchanged;
+                Keep(texture, captureUs);
+                return CaptureOutcome.Kept;
+            }
+
+            // Newer than anything kept.
+            _hasKept = false;
+            frame = Convert(texture, captureUs);
+            return frame is null ? CaptureOutcome.Unchanged : CaptureOutcome.Frame;
         }
         catch (SharpGenException ex)
         {
-            LanLogger.Remote("error", reason: $"AcquireNextFrame 0x{ex.ResultCode.Code:X8}");
-            return null;
+            NoteLost(ex.ResultCode.Code, "");
+            return CaptureOutcome.Lost;
         }
         finally
         {
             resource?.Dispose();
-            try { duplication.ReleaseFrame(); } catch { /* already released */ }
+            if (acquired)
+            {
+                try { duplication.ReleaseFrame(); } catch { /* lost; the next acquire says so */ }
+            }
         }
+    }
+
+    private void Keep(ID3D11Texture2D texture, ulong captureUs)
+    {
+        if (_kept is null)
+        {
+            var source = texture.Description;
+            _kept = _device!.CreateTexture2D(new Texture2DDescription
+            {
+                Width = source.Width, Height = source.Height, MipLevels = 1, ArraySize = 1,
+                Format = source.Format,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Default,
+                // What the video processor asks of a texture it reads from.
+                BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
+                CPUAccessFlags = CpuAccessFlags.None,
+            });
+        }
+        _context!.CopyResource(_kept, texture);
+        _keptCaptureUs = captureUs;
+        _hasKept = true;
+    }
+
+    /// <summary>The picture that arrived too soon, now that its slot has come.</summary>
+    public CapturedFrame? ConvertKept()
+    {
+        if (!_hasKept || _kept is null) return null;
+        _hasKept = false;
+        return Convert(_kept, _keptCaptureUs);
+    }
+
+    private CapturedFrame? Convert(ID3D11Texture2D texture, ulong captureUs)
+    {
+        ulong started = NowUs();
+        var nv12 = _converter!.Convert(texture, out int stride);
+        if (nv12 is null) return null;
+        // From here, not from the frame's own timestamp — otherwise this
+        // silently includes the frame's age and reads three times too high.
+        ConvertUs = NowUs() - started;
+
+        return new CapturedFrame
+        {
+            Nv12 = nv12, Width = _surface.Width, Height = _surface.Height, Stride = stride,
+            // The host clock in microseconds, carried verbatim into the
+            // media frame header. Taken at acquire rather than at delivery:
+            // the difference is the time the frame spent being converted,
+            // which is exactly the latency the measurement exists to catch.
+            CaptureUs = captureUs,
+        };
     }
 
     private void Release()
     {
         _converter?.Dispose(); _converter = null;
-        _staging?.Dispose(); _staging = null;
+        _kept?.Dispose(); _kept = null;
+        _hasKept = false;
         _duplication?.Dispose(); _duplication = null;
         _context?.Dispose(); _context = null;
         _device?.Dispose(); _device = null;

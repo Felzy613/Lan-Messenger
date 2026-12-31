@@ -54,12 +54,15 @@ final class RemoteDesktopSession {
 
     enum StartFailure: Error, CustomStringConvertible {
         case alreadyRunning
+        /// The peer left while this side was still starting.
+        case channelClosed
         case capture(ScreenCaptureError)
         case encoder(Error)
 
         var description: String {
             switch self {
             case .alreadyRunning: return "a remote desktop session is already running"
+            case .channelClosed:  return "the other side left before sharing started"
             case .capture(let e):  return e.description
             case .encoder(let e):  return "could not start the encoder: \(e)"
             }
@@ -73,7 +76,28 @@ final class RemoteDesktopSession {
     private(set) var startedAt: Date?
     private(set) var dimensions: H264VideoDimensions?
 
+    /// What the host last said about itself. Viewer side; nil when there is
+    /// nothing worth telling the user.
+    private(set) var hostState: RemoteHostState?
+
     var isRunning: Bool { mode != nil }
+
+    /// True from the moment a transport is taken until its session is running or
+    /// has failed. Starting capture is a real wait, and this object is every bit
+    /// as taken during it as it is afterwards.
+    private var isStarting = false
+
+    /// Whether this object already belongs to a channel. A second one must be
+    /// refused, never swapped in.
+    var isBusy: Bool { isRunning || isStarting }
+
+    /// The live session's id, for tying a prompt or an answer to it.
+    var sessionID: String? { isRunning ? media?.sessionID : nil }
+
+    /// Whether `media` is the channel this session runs on. Two can be open at
+    /// once — the live one, and one about to be refused — and what happens to
+    /// the second is none of the first one's business.
+    func isCurrent(_ media: MediaSession) -> Bool { self.media === media }
 
     /// Fires whenever the session starts, changes grant, or ends, so the UI can
     /// follow without polling.
@@ -86,7 +110,7 @@ final class RemoteDesktopSession {
 
     // MARK: - Machinery
 
-    private var capture: ScreenCaptureSource?
+    private var capture: RemoteCaptureSource?
     private var sendPipeline: VideoSendPipeline?
     private var receivePipeline: VideoReceivePipeline?
 
@@ -108,11 +132,17 @@ final class RemoteDesktopSession {
     private var outstandingPings: [UInt64: UInt64] = [:]
     private var nextPingID: UInt64 = 1
 
+    /// Viewer side: how often a damaged picture may ask for repair.
+    private var keyframeLimiter = KeyframeRequestLimiter()
+
     /// Raised when the peer asks for control. The second consent prompt is the
     /// interface's business, so this object only reports the request.
     var onControlRequested: (() -> Void)?
     private var presenter: SampleBufferVideoPresenter?
-    private let guardian = RemoteSessionGuard()
+    private let guardian: RemoteSessionGuarding
+    private let indicator: RemoteHostIndicating
+    private let makeCapture: (ScreenCaptureConfiguration) -> RemoteCaptureSource
+    private let postEvent: (CGEvent) -> Void
 
     /// Where decoded frames go. Set by the owner before starting, so the window
     /// is the caller's business rather than this object's.
@@ -130,9 +160,20 @@ final class RemoteDesktopSession {
 
     /// - Parameter appendAudit: writes a record into the conversation. Injected
     ///   rather than reached for, so a session can be exercised without a
-    ///   history store.
-    init(appendAudit: @escaping (RemoteAuditEntry) -> Void = { _ in }) {
+    ///   history store. The rest are the things a test must not touch for real:
+    ///   the screen, the global hotkey, the indicator and the pointer.
+    init(appendAudit: @escaping (RemoteAuditEntry) -> Void = { _ in },
+         makeCapture: @escaping (ScreenCaptureConfiguration) -> RemoteCaptureSource = {
+             ScreenCaptureSource(configuration: $0)
+         },
+         guardian: RemoteSessionGuarding? = nil,
+         indicator: RemoteHostIndicating? = nil,
+         postEvent: @escaping (CGEvent) -> Void = RemoteInputInjector.postToSystem) {
         self.appendAudit = appendAudit
+        self.makeCapture = makeCapture
+        self.guardian = guardian ?? RemoteSessionGuard()
+        self.indicator = indicator ?? RemoteHostIndicatorPresenter.shared
+        self.postEvent = postEvent
     }
 
     // MARK: - Start
@@ -143,16 +184,37 @@ final class RemoteDesktopSession {
     func startHosting(peerName: String, peerIP: String, media: MediaSession,
                       configuration: ScreenCaptureConfiguration = ScreenCaptureConfiguration())
     async throws {
-        adopt(media)
-        try await start(mode: .host(peerName: peerName, peerIP: peerIP),
+        try await begin(.host(peerName: peerName, peerIP: peerIP), on: media,
                         configuration: configuration)
     }
 
     /// Watches a peer's screen. Captures nothing.
     func startViewing(peerName: String, peerIP: String, media: MediaSession) async throws {
-        adopt(media)
-        try await start(mode: .viewer(peerName: peerName, peerIP: peerIP),
+        try await begin(.viewer(peerName: peerName, peerIP: peerIP), on: media,
                         configuration: ScreenCaptureConfiguration())
+    }
+
+    /// Refuses before it adopts. In the other order, a second viewer was turned
+    /// away only after its transport had replaced the live one: the first
+    /// viewer's channel stayed open and could still send input, but nothing here
+    /// referred to it any more, so Stop closed the wrong socket.
+    private func begin(_ mode: Mode, on media: MediaSession,
+                       configuration: ScreenCaptureConfiguration) async throws {
+        guard !isBusy else { throw StartFailure.alreadyRunning }
+        isStarting = true
+        defer { isStarting = false }
+
+        adopt(media)
+        do {
+            try await start(mode: mode, configuration: configuration)
+        } catch {
+            // Let go of it, so nothing that arrives on it afterwards is heard.
+            // Closing it is the caller's: it is the caller's to explain.
+            self.media = nil
+            presenter = nil
+            receivePipeline = nil
+            throw error
+        }
     }
 
     /// Takes the transport and wires inbound routing — for BOTH roles, which is
@@ -168,12 +230,15 @@ final class RemoteDesktopSession {
     /// as "Request Control does nothing, anywhere, silently".
     ///
     /// Frames arrive on the media session's read thread, so the hop to the main
-    /// actor is not optional.
+    /// actor is not optional. Every one is checked against the current channel
+    /// after that hop: a channel that was refused, or that belonged to the
+    /// session before this one, must not steer this one.
     func adopt(_ media: MediaSession) {
         self.media = media
-        media.onFrame = { [weak self] frame in
-            Task { @MainActor [weak self] in
-                self?.route(frame)
+        media.onFrame = { [weak self, weak media] frame in
+            Task { @MainActor [weak self, weak media] in
+                guard let self, let media, self.isCurrent(media) else { return }
+                self.route(frame)
             }
         }
         // The clock estimate rides the keepalive rather than owning a timer:
@@ -181,9 +246,10 @@ final class RemoteDesktopSession {
         // the one context guaranteed not to be the read loop. A ping scheduled
         // onto the read loop would never be dequeued, which is the failure this
         // project has now had three times.
-        media.onKeepaliveTick = { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.sendPing()
+        media.onKeepaliveTick = { [weak self, weak media] in
+            Task { @MainActor [weak self, weak media] in
+                guard let self, let media, self.isCurrent(media) else { return }
+                self.sendPing()
             }
         }
     }
@@ -208,15 +274,16 @@ final class RemoteDesktopSession {
 
     private func start(mode: Mode,
                        configuration: ScreenCaptureConfiguration) async throws {
-        guard !isRunning else { throw StartFailure.alreadyRunning }
+        // The peer can hang up between attaching and this. That close was
+        // reported to nobody, so a session started now would never hear of it.
+        guard media?.isRunning == true else { throw StartFailure.channelClosed }
 
         // Presentation first. A viewer that starts capturing before it has
         // anywhere to put the frames spends the first second discarding them.
         if mode.presentsLocally {
             let presenter = SampleBufferVideoPresenter()
             presenter.onNeedsKeyframe = { [weak self] reason in
-                self?.sendPipeline?.latchKeyframe()
-                NetLogger.remote(event: "keyframe_request", reason: reason)
+                self?.requestKeyframe(reason)
             }
             self.presenter = presenter
 
@@ -231,8 +298,8 @@ final class RemoteDesktopSession {
                     self?.onSample?(sample)
                 }
             }
-            receive.onKeyframeNeeded = { [weak self] _ in
-                Task { @MainActor in self?.sendPipeline?.latchKeyframe() }
+            receive.onKeyframeNeeded = { [weak self] reason in
+                Task { @MainActor in self?.requestKeyframe(reason) }
             }
             // A viewer has no capture to learn the picture size from, so it
             // learns it from the decoder. Without this `dimensions` stays nil
@@ -252,8 +319,20 @@ final class RemoteDesktopSession {
 
 
         if mode.capturesLocally {
-            let source = ScreenCaptureSource(configuration: configuration)
-            try await source.start()
+            let source = makeCapture(configuration)
+            do {
+                try await source.start()
+            } catch let error as ScreenCaptureError {
+                throw StartFailure.capture(error)
+            }
+            // Starting took real time and the viewer may have left during it.
+            // Nothing else would notice: the close was reported while there was
+            // no session to end, so the screen would go on being read with
+            // nobody watching.
+            guard media?.isRunning == true else {
+                source.stop()
+                throw StartFailure.channelClosed
+            }
             guard let size = source.currentSize else {
                 source.stop()
                 throw StartFailure.capture(.streamFailed("capture started without a size"))
@@ -294,13 +373,14 @@ final class RemoteDesktopSession {
             self.sendPipeline = send
             self.dimensions = size
 
-            // Built here rather than at grant time so the surface it resolves
-            // coordinates against is the one actually being captured.
-            let captured = size
+            // Asks the source which display it is reading, and the system where
+            // that display is, every time. Both change under a live session.
             self.injector = RemoteInputInjector(
                 grant: { [weak self] in self?.grant.grant ?? .none },
-                surface: { CGRect(x: 0, y: 0, width: CGFloat(captured.width),
-                                  height: CGFloat(captured.height)) })
+                surface: { [weak source] in
+                    source?.capturedDisplayID.map(CGDisplayBounds) ?? .null
+                },
+                post: postEvent)
         }
 
         self.mode = mode
@@ -324,6 +404,8 @@ final class RemoteDesktopSession {
         // because it produces a plausible number.
         clockSync = RemoteClockSync()
         outstandingPings.removeAll()
+        keyframeLimiter = KeyframeRequestLimiter()
+        hostState = nil
 
         armGuard()
         showIndicator()
@@ -382,8 +464,9 @@ final class RemoteDesktopSession {
     private func handleControl(_ message: MediaControlMessage) {
         switch message {
         case .controlRequest:
-            // The second consent. Never granted here — this only asks.
-            guard mode?.capturesLocally == true else { return }
+            // The second consent. Never granted here — this only asks. A
+            // viewer that already has control has nothing left to ask for.
+            guard mode?.capturesLocally == true, grant.grant == .viewing else { return }
             NetLogger.remote(event: "control_requested", reason: mode?.peerName ?? "")
             onControlRequested?()
 
@@ -436,10 +519,44 @@ final class RemoteDesktopSession {
             sendPipeline?.latchKeyframe()
             NetLogger.remote(event: "keyframe_request", reason: reason)
 
+        case .hostState(let state):
+            guard mode?.capturesLocally == false else { return }
+            hostState = state.isNotable ? state : nil
+            NetLogger.remote(event: "host_state",
+                             reason: "secure_desktop=\(state.secureDesktop) "
+                                   + "elevated_focus=\(state.elevatedFocus) locked=\(state.locked)")
+            onChange?()
+
         default:
             break
         }
     }
+
+    /// Asks the host for an IDR. Viewer side.
+    ///
+    /// This used to latch a keyframe on the viewer's own send pipeline, which a
+    /// viewer does not have, so nothing was ever sent and a damaged picture
+    /// stayed damaged until the host's next scheduled keyframe.
+    private func requestKeyframe(_ reason: String) {
+        guard let media, let wait = keyframeLimiter.request(at: Self.uptime()) else { return }
+        if wait == 0 {
+            sendDueKeyframeRequest(reason)
+            return
+        }
+        Task { @MainActor [weak self, weak media] in
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            guard let self, let media, self.isCurrent(media) else { return }
+            self.sendDueKeyframeRequest(reason)
+        }
+    }
+
+    private func sendDueKeyframeRequest(_ reason: String) {
+        guard keyframeLimiter.takeDue(at: Self.uptime()) else { return }
+        NetLogger.remote(event: "keyframe_request", reason: reason)
+        sendControl(.keyframeRequest(reason: reason))
+    }
+
+    private static func uptime() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     /// Sends one control message to the peer. No-op without a channel.
     func sendControl(_ message: MediaControlMessage) {
@@ -488,11 +605,32 @@ final class RemoteDesktopSession {
         return true
     }
 
+    /// The second consent prompt's Allow, for the session it was asked about.
+    ///
+    /// A prompt can outlive its session — they end from six directions — and an
+    /// Allow meant for one peer must never hand the keyboard to whoever is
+    /// connected by the time it is pressed.
+    @discardableResult
+    func grantControl(forSession id: String) -> Bool {
+        guard sessionID == id else {
+            NetLogger.remote(event: "control_refused", sessionID: id,
+                             reason: "the session it was asked for has ended")
+            return false
+        }
+        guard grantControl() else { return false }
+        sendControl(.controlGrant)
+        return true
+    }
+
     @discardableResult
     func revokeControl() -> Bool {
         guard grant.revokeControl() else { return false }
         media?.inputArmed = false
         injector?.releaseEverything()
+        // Said, not just done. Without it the viewer went on believing it had
+        // control: its window kept taking the keyboard and sending keystrokes
+        // that were dropped here, with nothing on its side to explain why.
+        if mode?.capturesLocally == true { sendControl(.controlRevoke) }
         appendAudit(RemoteAuditEntry(event: .controlRevoked,
                                      peerName: mode?.peerName ?? "",
                                      viewing: mode?.capturesLocally == false))
@@ -508,7 +646,12 @@ final class RemoteDesktopSession {
     /// arrives here, so the order is the same every time and nothing is left
     /// running because one caller forgot a step.
     func stop(_ reason: RemoteStopReason) {
-        guard let mode else { return }
+        guard let mode else {
+            // Still starting. Closing the channel is what makes `start` unwind
+            // when its wait is over.
+            if isStarting { media?.stop() }
+            return
+        }
         let duration = startedAt.map { Date().timeIntervalSince($0) } ?? 0
 
         // Capture first, always. A host whose screen is still being read after
@@ -535,6 +678,9 @@ final class RemoteDesktopSession {
         // signal that always arrives — a crashing peer sends nothing else —
         // and remote_end rides alongside it to supply the reason.
         if let media {
+            // This session's prompt only. Another peer's invite may be on screen
+            // at the same time, and dismissing that one would decline it.
+            RemoteConsentPresenter.shared.dismiss(sessionID: media.sessionID, reason: .declined)
             announceEnd?(media.sessionID, media.peerIP, reason)
             media.onFrame = nil
             media.onKeepaliveTick = nil
@@ -547,13 +693,13 @@ final class RemoteDesktopSession {
         presenter = nil
 
         guardian.disarm()
-        RemoteHostIndicatorPresenter.shared.hide()
-        RemoteConsentPresenter.shared.dismiss(sessionID: "", reason: .declined)
+        indicator.hide()
 
         grant.end()
         self.mode = nil
         startedAt = nil
         dimensions = nil
+        hostState = nil
 
         appendAudit(RemoteAuditEntry(event: .sessionEnded,
                                      peerName: mode.peerName,
@@ -580,7 +726,7 @@ final class RemoteDesktopSession {
     /// alarming and wrong.
     private func showIndicator() {
         guard let mode, mode.capturesLocally else { return }
-        RemoteHostIndicatorPresenter.shared.show(
+        indicator.show(
             peerName: mode.peerName,
             grant: grant.grant,
             startedAt: startedAt ?? Date(),

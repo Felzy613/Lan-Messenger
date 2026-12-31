@@ -71,3 +71,31 @@ enum RemoteInputGeometry {
         return Int32(bounded)
     }
 }
+
+/// Turns fractional scroll deltas into whole lines without losing the fractions.
+///
+/// A trackpad moved slowly sends a tenth of a line at a time. Truncating each
+/// event on its own makes every one of them zero, so slow scrolling did nothing
+/// at all. What is left over is carried to the next event instead.
+///
+/// One per axis. Mirror of RemoteScrollAccumulator in RemoteInputGeometry.cs.
+struct RemoteScrollAccumulator {
+
+    private var remainder = 0.0
+
+    /// The whole lines to scroll now, capped like `clampScroll`.
+    mutating func add(_ lines: Double) -> Int32 {
+        guard lines.isFinite else { return 0 }
+        // Turning round starts afresh: a leftover from the other direction would
+        // swallow the first of the new one.
+        if lines * remainder < 0 { remainder = 0 }
+
+        let limit = Double(RemoteInputGeometry.maxScrollLines)
+        let total = remainder + min(max(lines, -limit), limit)
+        let whole = total.rounded(.towardZero)
+        remainder = total - whole
+        return RemoteInputGeometry.clampScroll(whole)
+    }
+
+    mutating func reset() { remainder = 0 }
+}

@@ -43,6 +43,18 @@ final class RemoteInviteCoordinatorTests: XCTestCase {
         var statuses: [String] = []
         /// Set by the test to answer whatever prompt is raised.
         var consentAnswer: RemoteConsentOutcome = .declined(.declined)
+        /// Leaves prompts open instead, for the test to answer in its own time.
+        var holdsPrompts = false
+        var openPrompts: [String: (RemoteConsentOutcome) -> Void] = [:]
+        /// Answers a held prompt the way the presenter does: once.
+        func answer(_ sessionID: String, _ outcome: RemoteConsentOutcome) {
+            openPrompts.removeValue(forKey: sessionID)?(outcome)
+        }
+        /// Leaves the attach connecting, for the test to finish.
+        var holdsAttach = false
+        var finishAttach: (@MainActor (Int32) -> Void)?
+        /// Whether something else is using the one session there is.
+        var isLive = false
         /// Session ids that had an accept window open at the moment the accept
         /// frame was written. The race this exists to catch is subtle: a peer
         /// can attach the instant it reads the accept, so the window must
@@ -92,22 +104,28 @@ final class RemoteInviteCoordinatorTests: XCTestCase {
                     recorder.windowOpenWhenAccepted[id] = registry.hasWindow(sessionID: id)
                 }
             },
-            attachOutbound: { ip, _ in
+            attachOutbound: { ip, _, completion in
                 recorder.attachCalls += 1
                 recorder.attachAddresses.append(ip)
-                return -1      // no real socket in a unit test
+                if recorder.holdsAttach { recorder.finishAttach = completion; return }
+                completion(-1)      // no real socket in a unit test
             },
             ownPublicKeyB64: { peers.localKeyB64 },
             ownUsername: { "Mac" },
             privateKey: { peers.localPrivate },
             mode: { mode },
             contacts: { saved },
-            hasLiveSession: { hasLiveSession },
+            hasLiveSession: { hasLiveSession || recorder.isLive },
             registry: { registry },
             presentConsent: { request, onOutcome in
                 recorder.prompts.append(request)
-                onOutcome(recorder.consentAnswer)
+                if recorder.holdsPrompts {
+                    recorder.openPrompts[request.sessionID] = onOutcome
+                } else {
+                    onOutcome(recorder.consentAnswer)
+                }
             },
+            dismissConsent: { recorder.answer($0, .declined(.declined)) },
             startViewing: { name, ip, _ in recorder.viewingStarts.append((name, ip)) },
             armHosting: { id, name, ip in recorder.hostingArmed.append((id, name, ip)) })
         let coordinator = RemoteInviteCoordinator(environment: env)
@@ -258,6 +276,135 @@ final class RemoteInviteCoordinatorTests: XCTestCase {
         XCTAssertEqual(recorder.hostingArmed.count, 1)
         XCTAssertEqual(recorder.hostingArmed.first?.0, invite.sessionId)
         XCTAssertTrue(recorder.viewingStarts.isEmpty)
+    }
+
+    // MARK: - A prompt nobody is waiting on
+
+    private func makeEnd(_ sessionID: String, key: String) -> RemoteControlPacket {
+        RemoteControlPacket(type: "remote_end", sessionId: sessionID, sender: "Dell",
+                            senderPublicKeyB64: key, port: 54232, reason: "user_stopped")
+    }
+
+    func testACancelledInviteTakesItsPromptDown() throws {
+        // The prompt used to stay for its full 45 seconds, and Allow then opened
+        // a window for somebody who had long since stopped waiting.
+        let peers = Peers()
+        let recorder = Recorder()
+        recorder.holdsPrompts = true
+        let coordinator = makeCoordinator(peers: peers, recorder: recorder)
+        let invite = try makeInvite(peers: peers)
+        coordinator.handleInvite(invite, from: "10.0.0.9")
+
+        // Anyone can read a session id off the network and send this.
+        coordinator.handleEnd(makeEnd(invite.sessionId, key: peers.remoteKeyB64), from: "10.0.0.66")
+        coordinator.handleEnd(makeEnd(invite.sessionId, key: "somebody else"), from: "10.0.0.9")
+        XCTAssertEqual(recorder.openPrompts.count, 1, "a stranger closed the prompt")
+
+        coordinator.handleEnd(makeEnd(invite.sessionId, key: peers.remoteKeyB64), from: "10.0.0.9")
+        XCTAssertTrue(recorder.openPrompts.isEmpty)
+        XCTAssertTrue(recorder.sent.isEmpty, "there is nobody left to decline to")
+    }
+
+    func testANewerInviteReplacesThatPeersOlderPrompt() throws {
+        let peers = Peers()
+        let recorder = Recorder()
+        recorder.holdsPrompts = true
+        let coordinator = makeCoordinator(peers: peers, recorder: recorder)
+        let first = try makeInvite(peers: peers)
+        let second = try makeInvite(peers: peers)
+        coordinator.handleInvite(first, from: "10.0.0.9")
+        coordinator.handleInvite(second, from: "10.0.0.9")
+        coordinator.handleInvite(second, from: "10.0.0.9")
+
+        XCTAssertEqual(recorder.prompts.count, 2)
+        XCTAssertEqual(Array(recorder.openPrompts.keys), [second.sessionId])
+        recorder.answer(second.sessionId, .accepted)
+        XCTAssertEqual(recorder.decodedTypes(), ["remote_accept"])
+    }
+
+    func testAllowIsRefusedWhenASessionStartedWhileThePromptWasUp() throws {
+        // Two prompts up at once, both allowed. Judging only the invite let the
+        // second viewer in on top of the first.
+        let peers = Peers()
+        let recorder = Recorder()
+        recorder.holdsPrompts = true
+        let registry = RemoteSessionRegistry()
+        let coordinator = makeCoordinator(peers: peers, registry: registry, recorder: recorder)
+        let invite = try makeInvite(peers: peers)
+        coordinator.handleInvite(invite, from: "10.0.0.9")
+
+        recorder.isLive = true
+        recorder.answer(invite.sessionId, .accepted)
+
+        XCTAssertEqual(recorder.decodedReasons(), ["busy"])
+        XCTAssertFalse(registry.hasWindow(sessionID: invite.sessionId))
+        XCTAssertTrue(recorder.hostingArmed.isEmpty)
+    }
+
+    // MARK: - Connecting
+
+    /// An invite the peer has accepted, stopped where the connection is being made.
+    private func connecting(_ peers: Peers, _ recorder: Recorder,
+                            _ registry: RemoteSessionRegistry) throws -> RemoteInviteCoordinator {
+        recorder.holdsAttach = true
+        let coordinator = makeCoordinator(peers: peers, registry: registry, recorder: recorder)
+        coordinator.invite(peerKey: peers.remoteKeyB64, peerIP: "10.0.0.9", peerName: "Dell")
+        let sessionID = try XCTUnwrap(coordinator.pendingSessionID)
+        let sealed = try makeInvite(peers: peers, sessionID: sessionID)
+        let accept = RemoteSessionPacket(type: "remote_accept", sessionId: sessionID, sender: "Dell",
+                                         senderPublicKeyB64: peers.remoteKeyB64, port: 54232,
+                                         nonce: sealed.nonce, ciphertext: sealed.ciphertext)
+        coordinator.handleAccept(accept, from: "10.0.0.9")
+        // The same answer again must not dial twice.
+        coordinator.handleAccept(accept, from: "10.0.0.9")
+        XCTAssertEqual(recorder.attachCalls, 1)
+        XCTAssertTrue(coordinator.hasInviteInFlight, "still busy with this while it connects")
+        return coordinator
+    }
+
+    private func makeSocketPair() throws -> (Int32, Int32) {
+        var ends: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &ends), 0)
+        return (ends[0], ends[1])
+    }
+
+    func testAConnectionThatArrivesAfterCancellingIsClosed() throws {
+        let peers = Peers()
+        let recorder = Recorder()
+        let coordinator = try connecting(peers, recorder, RemoteSessionRegistry())
+        coordinator.cancelInvite()
+
+        let (ours, theirs) = try makeSocketPair()
+        defer { close(theirs) }
+        recorder.finishAttach?(ours)
+
+        XCTAssertTrue(recorder.viewingStarts.isEmpty, "a cancelled session opened anyway")
+        var byte: UInt8 = 0
+        XCTAssertEqual(recv(theirs, &byte, 1, MSG_DONTWAIT), 0, "the socket was left open")
+    }
+
+    func testAFailedConnectionSaysSoAndFreesTheButton() throws {
+        let peers = Peers()
+        let recorder = Recorder()
+        let coordinator = try connecting(peers, recorder, RemoteSessionRegistry())
+        recorder.finishAttach?(-1)
+
+        XCTAssertEqual(recorder.statuses.last, "Could not reach Dell.")
+        XCTAssertFalse(coordinator.hasInviteInFlight)
+    }
+
+    func testAConnectionThatSucceedsOpensTheViewer() throws {
+        let peers = Peers()
+        let recorder = Recorder()
+        let registry = RemoteSessionRegistry()
+        let coordinator = try connecting(peers, recorder, registry)
+        let (ours, theirs) = try makeSocketPair()
+        defer { close(theirs) }
+        recorder.finishAttach?(ours)
+
+        XCTAssertEqual(recorder.viewingStarts.count, 1)
+        XCTAssertFalse(coordinator.hasInviteInFlight)
+        registry.closeAll()
     }
 
     // MARK: - Initiator

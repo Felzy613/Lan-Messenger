@@ -108,6 +108,7 @@ final class RemoteSessionRegistry {
 
     func hasWindow(sessionID: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
+        pruneLocked()
         return windows[sessionID] != nil
     }
 

@@ -121,4 +121,41 @@ public class RemoteInputGeometryTests
         Assert.AreEqual(3, RemoteInputGeometry.ClampScroll(3));
         Assert.AreEqual(0, RemoteInputGeometry.ClampScroll(double.NaN));
     }
+
+    // The same numbers as RemoteInputGeometryTests on the Mac, so one swipe
+    // scrolls both hosts equally far.
+
+    [TestMethod]
+    public void FractionsAddUpToWholeLines()
+    {
+        var scroll = new RemoteScrollAccumulator();
+        CollectionAssert.AreEqual(new[] { 0, 0, 1, 0, 1 },
+            new[] { 0.4, 0.4, 0.4, 0.4, 0.4 }.Select(scroll.Add).ToArray());
+        Assert.AreEqual(2, scroll.Add(2.5));
+        Assert.AreEqual(1, scroll.Add(0.5));
+    }
+
+    [TestMethod]
+    public void TurningRoundDoesNotHaveToPayBackTheLeftover()
+    {
+        var scroll = new RemoteScrollAccumulator();
+        Assert.AreEqual(0, scroll.Add(0.75));
+        Assert.AreEqual(-1, scroll.Add(-1));
+        Assert.AreEqual(0, scroll.Add(-0.5));
+        Assert.AreEqual(-1, scroll.Add(-0.5));
+    }
+
+    [TestMethod]
+    public void AbsurdAndUnusableDeltasDoNotAccumulate()
+    {
+        var scroll = new RemoteScrollAccumulator();
+        Assert.AreEqual(0, scroll.Add(0.5));
+        Assert.AreEqual(0, scroll.Add(double.NaN));
+        Assert.AreEqual(0, scroll.Add(double.PositiveInfinity));
+        Assert.AreEqual(120, scroll.Add(1_000_000));
+        Assert.AreEqual(1, scroll.Add(0.5), "the half line from before is still owed");
+        scroll.Add(0.9);
+        scroll.Reset();
+        Assert.AreEqual(0, scroll.Add(0.5));
+    }
 }

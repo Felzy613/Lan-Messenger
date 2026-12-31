@@ -21,6 +21,13 @@ namespace LanMessenger.Core.Networking.Media;
 // SendInput with KEYEVENTF_SCANCODE rather than virtual keys, so Windows applies
 // the host's own layout — see HidKeyMap for why that matters.
 
+/// <summary>One event as it is about to be given to SendInput.</summary>
+/// <param name="Flags">MOUSEEVENTF_* for the mouse, KEYEVENTF_* for a key.</param>
+/// <param name="Data">Wheel movement. Mouse only.</param>
+/// <param name="Scan">Scan code, or the character for a Unicode event. Keys only.</param>
+public readonly record struct SyntheticInput(
+    bool IsMouse, uint Flags, int Data = 0, int X = 0, int Y = 0, ushort Scan = 0);
+
 public sealed class RemoteInputInjector
 {
     // ---- Win32 -------------------------------------------------------------
@@ -94,7 +101,14 @@ public sealed class RemoteInputInjector
 
     private readonly Func<RemoteGrant> _grant;
     private readonly Func<(int X, int Y, int Width, int Height)> _surface;
+    private readonly Action<SyntheticInput> _send;
     private readonly HashSet<ushort> _keysDown = [];
+    private readonly HashSet<RemotePointerButton> _buttonsDown = [];
+    private readonly RemoteScrollAccumulator _verticalScroll = new();
+    private readonly RemoteScrollAccumulator _horizontalScroll = new();
+    /// Held for a whole burst, and for the whole of letting go. Input arrives on
+    /// the media thread and Stop comes from anywhere, so without it a key could
+    /// go down just after everything had been lifted, and stay down.
     private readonly object _gate = new();
     private long _refused;
     private int _movesLogged;
@@ -104,13 +118,18 @@ public sealed class RemoteInputInjector
     /// <param name="surface">
     /// The rectangle being shared, in virtual-screen pixels. Normalized
     /// coordinates resolve against this and nothing else — a viewer sees the
-    /// shared surface, so that is the only thing its 0..1 can mean.
+    /// shared surface, so that is the only thing its 0..1 can mean. Read at
+    /// every event, because the display can change while it is being shared.
     /// </param>
+    /// <param name="send">Where events go. Injected so a test can see them
+    /// without moving the pointer of whoever is running it.</param>
     public RemoteInputInjector(Func<RemoteGrant> grant,
-                               Func<(int, int, int, int)>? surface = null)
+                               Func<(int, int, int, int)>? surface = null,
+                               Action<SyntheticInput>? send = null)
     {
         _grant = grant;
         _surface = surface ?? DefaultSurface;
+        _send = send ?? SendToSystem;
     }
 
     /// <summary>How many records were refused for want of a grant.</summary>
@@ -126,20 +145,24 @@ public sealed class RemoteInputInjector
     /// <summary>Injects a decoded burst. Silently does nothing without control.</summary>
     public void Inject(IReadOnlyList<RemoteInputRecord> records)
     {
-        // Checked here, not trusted from the caller. A bug upstream must not
-        // become keyboard access.
-        if (_grant() != RemoteGrant.Control)
+        lock (_gate)
         {
-            Interlocked.Add(ref _refused, records.Count);
-            return;
-        }
-
-        foreach (var record in records)
-        {
-            try { InjectOne(record); }
-            catch (Exception ex)
+            // Checked here, not trusted from the caller. A bug upstream must not
+            // become keyboard access. Inside the lock, so that a grant withdrawn
+            // before ReleaseEverything is seen by every burst after it.
+            if (_grant() != RemoteGrant.Control)
             {
-                LanLogger.Remote("error", reason: $"input injection failed: {ex.Message}");
+                Interlocked.Add(ref _refused, records.Count);
+                return;
+            }
+
+            foreach (var record in records)
+            {
+                try { InjectOne(record); }
+                catch (Exception ex)
+                {
+                    LanLogger.Remote("error", reason: $"input injection failed: {ex.Message}");
+                }
             }
         }
     }
@@ -155,6 +178,8 @@ public sealed class RemoteInputInjector
             case RemoteInputRecordKind.PointerButton:
                 MoveTo(record.X, record.Y);
                 SendMouse(ButtonFlag(record.Button, record.Down), 0);
+                if (record.Down) _buttonsDown.Add(record.Button);
+                else _buttonsDown.Remove(record.Button);
                 if (Interlocked.Increment(ref _buttonsLogged) <= 6)
                 {
                     LanLogger.Remote("input_button",
@@ -165,13 +190,14 @@ public sealed class RemoteInputInjector
 
             case RemoteInputRecordKind.PointerScroll:
                 MoveTo(record.X, record.Y);
-                // Lines to notches. Vertical is inverted relative to the wire:
-                // positive dy means content moving up, which Windows expresses
-                // as a negative wheel delta.
-                int vertical = RemoteInputGeometry.ClampScroll(record.Dy);
-                int horizontal = RemoteInputGeometry.ClampScroll(record.Dx);
-                if (vertical != 0) SendMouse(MOUSEEVENTF_WHEEL, (uint)(-vertical * WHEEL_DELTA));
-                if (horizontal != 0) SendMouse(MOUSEEVENTF_HWHEEL, (uint)(horizontal * WHEEL_DELTA));
+                // Lines to notches. Positive dy is up on the wire and up for the
+                // wheel, so it passes straight through. Positive dx is left on
+                // the wire and right for the tilt wheel, so that one is turned
+                // round. See PROTOCOL.md → Scroll Direction.
+                int vertical = _verticalScroll.Add(record.Dy);
+                int horizontal = _horizontalScroll.Add(record.Dx);
+                if (vertical != 0) SendMouse(MOUSEEVENTF_WHEEL, vertical * WHEEL_DELTA);
+                if (horizontal != 0) SendMouse(MOUSEEVENTF_HWHEEL, -horizontal * WHEEL_DELTA);
                 break;
 
             case RemoteInputRecordKind.Key:
@@ -254,12 +280,9 @@ public sealed class RemoteInputInjector
         {
             // A key this build cannot express. Logged once per usage rather than
             // per keystroke: a held key would otherwise fill the log.
-            lock (_gate)
+            if (_unmappedSeen.Add(usage))
             {
-                if (_unmappedSeen.Add(usage))
-                {
-                    LanLogger.Remote("input_unmapped", reason: $"HID usage 0x{usage:X2}");
-                }
+                LanLogger.Remote("input_unmapped", reason: $"HID usage 0x{usage:X2}");
             }
             return;
         }
@@ -268,12 +291,9 @@ public sealed class RemoteInputInjector
         if (mapped.Extended) flags |= KEYEVENTF_EXTENDEDKEY;
         if (!down) flags |= KEYEVENTF_KEYUP;
 
-        SendKeyboard(0, mapped.ScanCode, flags);
+        SendKeyboard(mapped.ScanCode, flags);
 
-        lock (_gate)
-        {
-            if (down) _keysDown.Add(usage); else _keysDown.Remove(usage);
-        }
+        if (down) _keysDown.Add(usage); else _keysDown.Remove(usage);
         _ = repeating;   // Windows repeats from the same down events; nothing extra to do.
     }
 
@@ -285,13 +305,10 @@ public sealed class RemoteInputInjector
         // that gets refused — refusing the modifiers would break every ordinary
         // chord that uses them.
         if (usage != 0x29) return false;      // Escape
-        lock (_gate)
-        {
-            bool ctrl = _keysDown.Contains(0xE0) || _keysDown.Contains(0xE4);
-            bool alt = _keysDown.Contains(0xE2) || _keysDown.Contains(0xE6);
-            bool shift = _keysDown.Contains(0xE1) || _keysDown.Contains(0xE5);
-            return ctrl && alt && shift;
-        }
+        bool ctrl = _keysDown.Contains(0xE0) || _keysDown.Contains(0xE4);
+        bool alt = _keysDown.Contains(0xE2) || _keysDown.Contains(0xE6);
+        bool shift = _keysDown.Contains(0xE1) || _keysDown.Contains(0xE5);
+        return ctrl && alt && shift;
     }
 
     private static bool IsKillSwitchComponent(ushort usage) => usage == 0x29;
@@ -303,66 +320,80 @@ public sealed class RemoteInputInjector
         // for most of what arrives here.
         foreach (char unit in text)
         {
-            SendKeyboard(0, unit, KEYEVENTF_UNICODE);
-            SendKeyboard(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+            SendKeyboard(unit, KEYEVENTF_UNICODE);
+            SendKeyboard(unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
         }
     }
 
     /// <summary>
-    /// Lifts every key this injector is holding.
+    /// Lifts every key and mouse button this injector is holding.
     /// </summary>
     /// <remarks>
     /// A session that ends mid-chord otherwise leaves the host holding whatever
-    /// was down, and a machine with Alt stuck behaves as if possessed. Called
-    /// from every teardown path, including the ones that are themselves errors.
+    /// was down, and a machine with Alt stuck behaves as if possessed. A button
+    /// left down is a drag that never ends. Called from every teardown path,
+    /// including the ones that are themselves errors.
+    ///
+    /// Withdraw the grant BEFORE calling this, or a burst still on its way can
+    /// press something again behind it.
     /// </remarks>
     public void ReleaseEverything()
     {
-        ushort[] held;
         lock (_gate)
         {
-            held = [.. _keysDown];
+            _verticalScroll.Reset();
+            _horizontalScroll.Reset();
+
+            int keys = _keysDown.Count, buttons = _buttonsDown.Count;
+            foreach (ushort usage in _keysDown)
+            {
+                if (HidKeyMap.ScanCode(usage) is not { } mapped) continue;
+                uint flags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+                if (mapped.Extended) flags |= KEYEVENTF_EXTENDEDKEY;
+                try { SendKeyboard(mapped.ScanCode, flags); } catch { /* going away anyway */ }
+            }
             _keysDown.Clear();
-        }
-        foreach (ushort usage in held)
-        {
-            if (HidKeyMap.ScanCode(usage) is not { } mapped) continue;
-            uint flags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
-            if (mapped.Extended) flags |= KEYEVENTF_EXTENDEDKEY;
-            try { SendKeyboard(0, mapped.ScanCode, flags); } catch { /* going away anyway */ }
-        }
-        if (held.Length > 0)
-        {
-            LanLogger.Remote("input_released", reason: $"{held.Length} key(s) lifted at teardown");
+
+            // No movement with it, so it comes up wherever the pointer is.
+            foreach (var button in _buttonsDown)
+            {
+                try { SendMouse(ButtonFlag(button, down: false), 0); } catch { /* as above */ }
+            }
+            _buttonsDown.Clear();
+
+            if (keys + buttons > 0)
+            {
+                LanLogger.Remote("input_released",
+                                 reason: $"{keys} key(s) and {buttons} button(s) lifted");
+            }
         }
     }
 
     // ---- Send --------------------------------------------------------------
 
-    private static void SendMouse(uint flags, uint data, int dx = 0, int dy = 0)
+    private void SendMouse(uint flags, int data, int dx = 0, int dy = 0)
     {
         if (flags == 0) return;
-        var input = new INPUT
-        {
-            type = INPUT_MOUSE,
-            u = new INPUTUNION
-            {
-                mi = new MOUSEINPUT { dx = dx, dy = dy, mouseData = data, dwFlags = flags },
-            },
-        };
-        SendInput(1, [input], Marshal.SizeOf<INPUT>());
+        _send(new SyntheticInput(true, flags, data, dx, dy));
     }
 
-    private static void SendKeyboard(ushort virtualKey, ushort scan, uint flags)
+    private void SendKeyboard(ushort scan, uint flags) =>
+        _send(new SyntheticInput(false, flags, Scan: scan));
+
+    private static void SendToSystem(SyntheticInput e)
     {
-        var input = new INPUT
+        var input = new INPUT { type = e.IsMouse ? INPUT_MOUSE : INPUT_KEYBOARD };
+        if (e.IsMouse)
         {
-            type = INPUT_KEYBOARD,
-            u = new INPUTUNION
+            input.u.mi = new MOUSEINPUT
             {
-                ki = new KEYBDINPUT { wVk = virtualKey, wScan = scan, dwFlags = flags },
-            },
-        };
+                dx = e.X, dy = e.Y, mouseData = unchecked((uint)e.Data), dwFlags = e.Flags,
+            };
+        }
+        else
+        {
+            input.u.ki = new KEYBDINPUT { wScan = e.Scan, dwFlags = e.Flags };
+        }
         SendInput(1, [input], Marshal.SizeOf<INPUT>());
     }
 }

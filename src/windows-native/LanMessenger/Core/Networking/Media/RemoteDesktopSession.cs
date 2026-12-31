@@ -29,12 +29,24 @@ public sealed class RemoteDesktopSession : IDisposable
     private readonly Action<RemoteAuditRecord> _appendAudit;
     private readonly object _gate = new();
 
-    private DesktopDuplicator? _capture;
-    private H264Encoder? _encoder;
-    private H264Decoder? _decoder;
+    private readonly Func<string?, IRemoteCaptureSource> _makeCapture;
+    private readonly Func<int, int, IRemoteVideoEncoder> _makeEncoder;
+    private readonly Func<IRemoteVideoDecoder> _makeDecoder;
+    private readonly Action<SyntheticInput>? _sendInput;
+
+    private IRemoteCaptureSource? _capture;
+    private IRemoteVideoEncoder? _encoder;
+    private IRemoteVideoDecoder? _decoder;
     private IVideoPresenter? _presenter;
     private Thread? _captureThread;
     private volatile bool _capturing;
+    /// Set to stop. Only the recovery path waits on it: the ordinary one is
+    /// paced by the capture call itself.
+    private readonly ManualResetEventSlim _stopCapture = new(false);
+
+    /// Keyframes asked for by this side: a viewer's requests to the host, or a
+    /// host's repairs after a dropped frame. Locked on itself.
+    private readonly KeyframeRequestLimiter _keyframes = new();
 
     private RemoteGrantState _grant = new();
     private DateTime? _startedAt;
@@ -44,8 +56,12 @@ public sealed class RemoteDesktopSession : IDisposable
     public Mode? CurrentMode { get; private set; }
     public bool IsRunning => CurrentMode is not null;
     public RemoteGrant Grant => _grant.Grant;
-    public int Width => _capture?.Width ?? _decoder?.Width ?? 0;
-    public int Height => _capture?.Height ?? _decoder?.Height ?? 0;
+    public int Width => _capture?.Surface.Width ?? _decoder?.Width ?? 0;
+    public int Height => _capture?.Surface.Height ?? _decoder?.Height ?? 0;
+
+    // Settable so tests can shrink them, like MediaSession's intervals.
+    public long SecureDesktopLimitMs { get; set; } = CaptureRecovery.SecureDesktopLimitMs;
+    public long CaptureFaultLimitMs { get; set; } = CaptureRecovery.FaultLimitMs;
 
     /// Frames ready for the wire. Set by the controller for a host; a viewer
     /// has no encoder, so this never fires for one.
@@ -72,9 +88,20 @@ public sealed class RemoteDesktopSession : IDisposable
     public Action<RemoteStopReason>? OnEnded { get; set; }
     public Action? OnChanged { get; set; }
 
-    public RemoteDesktopSession(Action<RemoteAuditRecord>? appendAudit = null)
+    /// <summary>What the host says about itself. Viewer side only.</summary>
+    public Action<RemoteHostState>? OnHostState { get; set; }
+
+    public RemoteDesktopSession(Action<RemoteAuditRecord>? appendAudit = null,
+                                Func<string?, IRemoteCaptureSource>? makeCapture = null,
+                                Func<int, int, IRemoteVideoEncoder>? makeEncoder = null,
+                                Func<IRemoteVideoDecoder>? makeDecoder = null,
+                                Action<SyntheticInput>? sendInput = null)
     {
         _appendAudit = appendAudit ?? (_ => { });
+        _makeCapture = makeCapture ?? (display => new DesktopDuplicator(display));
+        _makeEncoder = makeEncoder ?? ((width, height) => new H264Encoder(width, height));
+        _makeDecoder = makeDecoder ?? (() => new H264Decoder());
+        _sendInput = sendInput;
     }
 
     // ---- Start -------------------------------------------------------------
@@ -104,63 +131,36 @@ public sealed class RemoteDesktopSession : IDisposable
             ClockSync = new RemoteClockSync();
             _outstandingPings.Clear();
 
-            // Presentation first. A viewer that starts capturing before it has
-            // anywhere to put frames spends its first second discarding them.
-            if (mode == Mode.Viewer)
+            try
             {
-                _presenter = presenter
-                    ?? throw new ArgumentNullException(nameof(presenter),
-                            "a presenting session needs somewhere to present");
-
-                _decoder = new H264Decoder
-                {
-                    OnKeyframeNeeded = reason => RequestKeyframe(reason),
-                    OnDimensionsChanged = (w, h) => OnChanged?.Invoke(),
-                };
-                _presenter.OnKeyframeNeeded = reason => RequestKeyframe(reason);
+                if (mode == Mode.Viewer) PrepareViewer(presenter);
+                else PrepareHost(display);
+            }
+            catch
+            {
+                // It never started, so nothing later should end it: that wrote
+                // "stopped sharing" into a history that had no start.
+                _capture?.Dispose(); _capture = null;
+                _encoder?.Dispose(); _encoder = null;
+                _decoder?.Dispose(); _decoder = null;
+                _injector = null;
+                _presenter = null;
+                CurrentMode = null;
+                _startedAt = null;
+                throw;
             }
 
+            _grant.Accept();
+            _appendAudit(new RemoteAuditRecord(RemoteAuditEvent.SessionStarted, _peerName,
+                                               viewing: mode == Mode.Viewer));
+            LanLogger.Remote("session_started", reason: $"{mode} {Width}x{Height}");
+
+            // Last. The loop can fail on its first lap, and has to find a
+            // session that has fully started to end.
             if (mode == Mode.Host)
             {
-                _capture = new DesktopDuplicator(display);
-                // Built here rather than at grant time so the surface it
-                // resolves coordinates against is the one actually being
-                // captured.
-                //
-                // The display's real position, not an assumed (0,0): on a
-                // multi-monitor host the shared display may start anywhere,
-                // including at a negative coordinate.
-                int capturedWidth = _capture.Width, capturedHeight = _capture.Height;
-                int originX = _capture.OriginX, originY = _capture.OriginY;
-                _injector = new RemoteInputInjector(
-                    () => _grant.Grant, () => (originX, originY, capturedWidth, capturedHeight));
-
-                _encoder = new H264Encoder(_capture.Width, _capture.Height);
-                _encoder.OnEncodedFrame = HandleEncodedFrame;
-
-                // An encoder that has stopped producing frames is the end of
-                // the session, not a log line. Without this the viewer sits on
-                // "waiting for first frame" with nothing on screen to say why.
-                //
-                // Off the calling thread on purpose: this fires from the
-                // encoder's own event pump, and Stop disposes the encoder,
-                // which joins that pump. Tearing down from inside it would be
-                // a thread joining itself.
-                _encoder.OnFatalError = detail => Task.Run(() =>
-                {
-                    LanLogger.Remote("session_fault", reason: $"encoder: {detail}");
-                    Stop(RemoteStopReason.Error);
-                });
-
-                // A viewer has no other source for the picture size, and needs
-                // it before the first frame.
-                OnControlMessage?.Invoke(MediaControlMessage.Video(new VideoConfig
-                {
-                    Width = _capture.Width, Height = _capture.Height,
-                    Scale = 1, DisplayId = 0, Codec = "h264",
-                }));
-
                 _capturing = true;
+                _stopCapture.Reset();
                 _captureThread = new Thread(CaptureLoop)
                 {
                     IsBackground = true,
@@ -168,14 +168,76 @@ public sealed class RemoteDesktopSession : IDisposable
                 };
                 _captureThread.Start();
             }
-
-            _grant.Accept();
-            _appendAudit(new RemoteAuditRecord(RemoteAuditEvent.SessionStarted, _peerName,
-                                               viewing: mode == Mode.Viewer));
-            LanLogger.Remote("session_started", reason: $"{mode} {Width}x{Height}");
         }
         OnChanged?.Invoke();
     }
+
+    private void PrepareViewer(IVideoPresenter? presenter)
+    {
+        // Presentation first. A viewer that starts decoding before it has
+        // anywhere to put frames spends its first second discarding them.
+        _presenter = presenter
+            ?? throw new ArgumentNullException(nameof(presenter),
+                    "a presenting session needs somewhere to present");
+
+        _decoder = _makeDecoder();
+        _decoder.OnKeyframeNeeded = RequestKeyframe;
+        _decoder.OnDimensionsChanged = (w, h) => OnChanged?.Invoke();
+        _presenter.OnKeyframeNeeded = RequestKeyframe;
+    }
+
+    private void PrepareHost(string? display)
+    {
+        var capture = _makeCapture(display);
+        _capture = capture;
+
+        // The display's real position, not an assumed (0,0): on a multi-monitor
+        // host the shared display may start anywhere, including at a negative
+        // coordinate. Read at every event rather than once, so a resolution
+        // change moves the clicks along with the picture.
+        _injector = new RemoteInputInjector(
+            () => _grant.Grant,
+            () =>
+            {
+                var now = capture.Surface;
+                return (now.X, now.Y, now.Width, now.Height);
+            },
+            _sendInput);
+
+        _encoder = StartEncoder(capture.Surface);
+        AnnounceVideoConfig(capture.Surface);
+    }
+
+    private IRemoteVideoEncoder StartEncoder(CaptureSurface surface)
+    {
+        var encoder = _makeEncoder(surface.Width, surface.Height);
+        encoder.OnEncodedFrame = HandleEncodedFrame;
+
+        // An encoder that has stopped producing frames is the end of the
+        // session, not a log line. Without this the viewer sits on "waiting for
+        // first frame" with nothing on screen to say why.
+        //
+        // Off the calling thread on purpose: this fires from the encoder's own
+        // event pump, and Stop disposes the encoder, which joins that pump.
+        // Tearing down from inside it would be a thread joining itself.
+        encoder.OnFatalError = detail => Task.Run(() =>
+        {
+            // One that a resize has already replaced has no say any more.
+            if (!ReferenceEquals(_encoder, encoder)) return;
+            LanLogger.Remote("session_fault", reason: $"encoder: {detail}");
+            Stop(RemoteStopReason.Error);
+        });
+        return encoder;
+    }
+
+    /// A viewer has no other source for the picture size, and needs it before
+    /// the first frame of that size.
+    private void AnnounceVideoConfig(CaptureSurface surface) =>
+        OnControlMessage?.Invoke(MediaControlMessage.Video(new VideoConfig
+        {
+            Width = surface.Width, Height = surface.Height,
+            Scale = 1, DisplayId = 0, Codec = "h264",
+        }));
 
     /// Its own thread, because AcquireNextFrame blocks until the screen changes.
     /// Frames per second the capture loop will encode at most.
@@ -189,40 +251,122 @@ public sealed class RemoteDesktopSession : IDisposable
         long attempts = 0, delivered = 0;
         long lastStatsAttempts = 0, captureUsTotal = 0, encodeUsTotal = 0;
         var clock = Stopwatch.StartNew();
-        long nextSlotMs = 0;
-        long intervalMs = 1000 / TargetFrameRate;
+        var pacer = new FramePacer(1000 / TargetFrameRate);
+        var recovery = new CaptureRecovery(SecureDesktopLimitMs, CaptureFaultLimitMs);
+        Func<bool> due = () => pacer.IsDue(clock.ElapsedMilliseconds);
+
+        var encodedSurface = _capture?.Surface;
+        // The last picture converted. Its buffer stays valid until the next
+        // conversion, which is what lets it be sent again.
+        CapturedFrame? last = null;
+        bool kept = false;      // a newer one is waiting, not yet converted
+        bool refused = false;   // the encoder had no room for the last one
 
         while (_capturing)
         {
-            // Pace by declining to convert, never by sleeping.
-            //
-            // The first version slept until the next slot. On paper that is a
-            // 33ms lap; in practice Thread.Sleep rounds up to the system timer
-            // granularity, which is 15.6ms by default, so a requested 21ms
-            // became about 31ms and the loop settled at 21fps with only 12ms of
-            // real work in it. The measurement said so plainly: capture 6-8ms,
-            // encode 1-4ms, lap 47ms.
-            //
-            // AcquireNextFrame is already the right wait. It blocks until the
-            // desktop actually changes, costs nothing while it waits, and has
-            // no rounding. So the loop now always acquires — duplication has to
-            // be drained anyway, since an unreleased frame blocks the next
-            // acquire — and only pays for the colour conversion when a slot is
-            // due. Frames arrive as fresh as the compositor can make them.
-            long now = clock.ElapsedMilliseconds;
-            bool due = now >= nextSlotMs;
-            if (due) nextSlotMs = now + intervalMs;
-
             try
             {
                 var capture = _capture;
                 var encoder = _encoder;
                 if (capture is null || encoder is null) return;
 
-                // Null means nothing changed. That is the ordinary case on a
-                // still screen and is not a failure of any kind.
+                if (recovery.IsLost)
+                {
+                    // The one place this loop waits for anything but the screen.
+                    // There is no screen, so there is nothing else to wait on.
+                    if (_stopCapture.Wait(recovery.NextDelayMs())) return;
+                    if (!capture.TryRecover())
+                    {
+                        long failedAt = clock.ElapsedMilliseconds;
+                        recovery.Failed(failedAt, capture.SecureDesktopActive);
+                        ReportHostState(capture);
+                        if (!recovery.ShouldGiveUp(failedAt)) continue;
+
+                        LanLogger.Remote("session_fault",
+                            reason: $"capture did not come back: {capture.LastFailure}");
+                        Stop(RemoteStopReason.Error);
+                        return;
+                    }
+                    recovery.Rebuilt();
+                    last = null;
+                    kept = refused = false;
+                    if (capture.Surface is { } surface && surface != encodedSurface)
+                    {
+                        if (!FollowDisplayChange(surface, encodedSurface)) return;
+                        encodedSurface = surface;
+                    }
+                    continue;
+                }
+
+                // Pace by declining to convert, never by sleeping.
+                //
+                // The first version slept until the next slot. On paper that is a
+                // 33ms lap; in practice Thread.Sleep rounds up to the system timer
+                // granularity, which is 15.6ms by default, so a requested 21ms
+                // became about 31ms and the loop settled at 21fps with only 12ms of
+                // real work in it. The measurement said so plainly: capture 6-8ms,
+                // encode 1-4ms, lap 47ms.
+                //
+                // AcquireNextFrame is already the right wait. It blocks until the
+                // desktop actually changes, costs nothing while it waits, and has
+                // no rounding. So the loop always acquires — duplication has to be
+                // drained anyway, since an unreleased frame blocks the next acquire
+                // — and only pays for the colour conversion when a slot is due.
+                // Frames arrive as fresh as the compositor can make them.
+                //
+                // A change that arrives between slots is kept, not dropped. Nothing
+                // may come after it.
+                bool repair;
+                lock (_keyframes) repair = _keyframes.TakeDue(Environment.TickCount64);
+                if (repair) encoder.LatchKeyframe();
+
+                bool repeat = last is not null && (refused || encoder.KeyframePending);
                 long t0 = Stopwatch.GetTimestamp();
-                var frame = capture.TryCapture(timeoutMs: 100, convert: due);
+                var outcome = capture.TryCapture(
+                    pacer.WaitMs(clock.ElapsedMilliseconds, owed: kept || repeat), due, out var frame);
+
+                if (outcome == CaptureOutcome.Lost)
+                {
+                    if (recovery.Failed(clock.ElapsedMilliseconds, capture.SecureDesktopActive))
+                    {
+                        LanLogger.Remote("capture_lost", reason: capture.LastFailure);
+                    }
+                    ReportHostState(capture);
+                    continue;
+                }
+                if (recovery.Worked(clock.ElapsedMilliseconds))
+                {
+                    LanLogger.Remote("capture_recovered",
+                        reason: $"{encodedSurface?.Width}x{encodedSurface?.Height}");
+                }
+                // The secure desktop coming and going is the one capture state a
+                // viewer needs told about, or they see a frozen picture and no
+                // reason for it.
+                ReportHostState(capture);
+
+                if (outcome == CaptureOutcome.Kept)
+                {
+                    kept = true;
+                }
+                else if (outcome == CaptureOutcome.Frame)
+                {
+                    kept = false;
+                }
+                else if (due())
+                {
+                    // Nothing newer came, so what is owed goes now.
+                    if (kept)
+                    {
+                        kept = false;
+                        frame = capture.ConvertKept();
+                    }
+                    else if (repeat)
+                    {
+                        // Sent as it is for a keyframe the viewer is waiting on: a
+                        // still screen has nothing new for one to ride on.
+                        frame = refused ? last : last!.At(MediaClock.NowUs());
+                    }
+                }
                 long t1 = Stopwatch.GetTimestamp();
                 captureUsTotal += (t1 - t0) / (Stopwatch.Frequency / 1_000_000L);
                 attempts++;
@@ -237,9 +381,7 @@ public sealed class RemoteDesktopSession : IDisposable
                     long laps = Math.Max(1, attempts - lastStatsAttempts);
                     LanLogger.Remote("capture_stats",
                         reason: $"attempts={attempts} delivered={delivered} "
-                              + $"accum={capture.AccumulatedFrames} "
-                              + $"age_ms={capture.FrameAgeUs / 1000} "
-                              + $"convert_us={capture.ConvertUs} "
+                              + $"{capture.StatsSummary} "
                               + $"capture_ms_avg={captureUsTotal / laps / 1000} "
                               + $"encode_ms_avg={encodeUsTotal / laps / 1000}");
                     lastStatsAttempts = attempts;
@@ -247,18 +389,11 @@ public sealed class RemoteDesktopSession : IDisposable
                     encodeUsTotal = 0;
                 }
 
-                // The secure desktop coming and going is the one capture state a
-                // viewer needs told about, or they see a frozen picture and no
-                // reason for it.
-                if (capture.SecureDesktopActive != _lastSecureDesktop)
-                {
-                    _lastSecureDesktop = capture.SecureDesktopActive;
-                    OnControlMessage?.Invoke(MediaControlMessage.Host(
-                        new RemoteHostState { SecureDesktop = _lastSecureDesktop }));
-                }
-
                 if (frame is null) continue;
-                encoder.Encode(frame.Nv12, frame.Stride, frame.CaptureUs);
+                pacer.Took(clock.ElapsedMilliseconds);
+                last = frame;
+
+                refused = !encoder.Encode(frame.Nv12, frame.Stride, frame.CaptureUs);
                 encodeUsTotal += (Stopwatch.GetTimestamp() - t1) / (Stopwatch.Frequency / 1_000_000L);
             }
             catch (Exception ex)
@@ -270,7 +405,66 @@ public sealed class RemoteDesktopSession : IDisposable
         }
     }
 
+    private void ReportHostState(IRemoteCaptureSource capture)
+    {
+        if (capture.SecureDesktopActive == _lastSecureDesktop) return;
+        _lastSecureDesktop = capture.SecureDesktopActive;
+        LanLogger.Remote("host_state",
+                         reason: _lastSecureDesktop ? "secure_desktop" : "desktop_back");
+        OnControlMessage?.Invoke(MediaControlMessage.Host(
+            new RemoteHostState { SecureDesktop = _lastSecureDesktop }));
+    }
+
+    /// <summary>
+    /// The display came back a different size, or somewhere else. False when the
+    /// session ended meanwhile.
+    /// </summary>
+    /// <remarks>
+    /// The encoder is built for one size and reads anything else as noise, so it
+    /// is replaced. The viewer needs nothing new for this: a different size comes
+    /// with new parameter sets in front of a keyframe, as it does from a Mac.
+    /// </remarks>
+    private bool FollowDisplayChange(CaptureSurface surface, CaptureSurface? before)
+    {
+        LanLogger.Remote("capture_size_changed",
+            reason: $"{surface.Width}x{surface.Height} at ({surface.X},{surface.Y})");
+        if (surface.Width == before?.Width && surface.Height == before.Height) return true;
+
+        IRemoteVideoEncoder? old;
+        lock (_gate) { old = _encoder; _encoder = null; }
+        if (old is null) return false;
+        // Gone before the new one starts, so no frame of the old size can follow
+        // one of the new. Outside the lock: it waits for the encoder's own thread.
+        old.Dispose();
+
+        var replacement = StartEncoder(surface);
+        lock (_gate)
+        {
+            if (CurrentMode is not null) { _encoder = replacement; replacement = null; }
+        }
+        if (replacement is not null)
+        {
+            replacement.Dispose();
+            return false;
+        }
+        AnnounceVideoConfig(surface);
+        OnChanged?.Invoke();
+        return true;
+    }
+
     private void HandleEncodedFrame(EncodedVideoFrame frame) => OnEncodedFrame?.Invoke(frame);
+
+    /// <summary>The link was too slow and a queued frame was thrown away.</summary>
+    /// <remarks>
+    /// Later frames are predicted from it, so the viewer's picture is damaged from
+    /// here on, and it cannot tell: nothing on its side fails to decode. Only this
+    /// end knows, so this end has to put it right.
+    /// </remarks>
+    public void NoteVideoDropped(bool replacedByKeyframe)
+    {
+        if (replacedByKeyframe) return;
+        lock (_keyframes) _keyframes.Request(Environment.TickCount64);
+    }
 
     /// A video frame arriving from the wire.
     /// <summary>Host side only. A viewer has none, which is the first of the two
@@ -305,8 +499,9 @@ public sealed class RemoteDesktopSession : IDisposable
         switch (message.Type)
         {
             case "control_request":
-                // The second consent. Never granted here — this only asks.
-                if (CurrentMode != Mode.Host) return;
+                // The second consent. Never granted here — this only asks, and
+                // only while there is something to ask for.
+                if (CurrentMode != Mode.Host || _grant.Grant != RemoteGrant.Viewing) return;
                 LanLogger.Remote("control_requested", reason: _peerName);
                 OnControlRequested?.Invoke();
                 break;
@@ -340,6 +535,11 @@ public sealed class RemoteDesktopSession : IDisposable
 
             case "keyframe_request":
                 _encoder?.LatchKeyframe();
+                break;
+
+            case "host_state":
+                if (CurrentMode != Mode.Viewer || message.State is null) return;
+                OnHostState?.Invoke(message.State);
                 break;
         }
     }
@@ -437,8 +637,11 @@ public sealed class RemoteDesktopSession : IDisposable
     public bool RevokeControl()
     {
         OnInputArmedChanged?.Invoke(false);
+        // The grant first: input still on its way is refused from here on, so
+        // nothing can go down again after it has been lifted.
+        bool revoked = _grant.RevokeControl();
         _injector?.ReleaseEverything();
-        if (!_grant.RevokeControl()) return false;
+        if (!revoked) return false;
         _appendAudit(new RemoteAuditRecord(RemoteAuditEvent.ControlRevoked, _peerName,
                                            viewing: CurrentMode == Mode.Viewer));
         OnControlMessage?.Invoke(MediaControlMessage.ControlRevoke());
@@ -448,9 +651,30 @@ public sealed class RemoteDesktopSession : IDisposable
 
     private void RequestKeyframe(string reason)
     {
-        // A host asks its own encoder; a viewer asks the peer.
-        if (_encoder is not null) _encoder.LatchKeyframe();
-        else OnControlMessage?.Invoke(MediaControlMessage.KeyframeRequest(reason));
+        // Asked of the peer, at most once a second. The host's own repairs go
+        // through NoteVideoDropped.
+        long? wait;
+        lock (_keyframes) wait = _keyframes.Request(Environment.TickCount64);
+        if (wait is not { } delay) return;
+        if (delay == 0) SendKeyframeRequest(reason);
+        else _ = Task.Delay((int)delay).ContinueWith(_ => SendKeyframeRequest(reason),
+                                                     TaskScheduler.Default);
+    }
+
+    private void SendKeyframeRequest(string reason)
+    {
+        if (CurrentMode != Mode.Viewer) return;
+        // Forced through at the time the limiter named: a timer that fires a
+        // moment early must not leave the request waiting for ever.
+        bool due;
+        lock (_keyframes)
+        {
+            due = _keyframes.TakeDue(Environment.TickCount64)
+               || _keyframes.TakeDue(Environment.TickCount64 + 20);
+        }
+        if (!due) return;
+        LanLogger.Remote("keyframe_request_sent", reason: reason);
+        OnControlMessage?.Invoke(MediaControlMessage.KeyframeRequest(reason));
     }
 
     // ---- Stop --------------------------------------------------------------
@@ -462,9 +686,9 @@ public sealed class RemoteDesktopSession : IDisposable
     {
         Mode? mode;
         double duration;
-        DesktopDuplicator? capture;
-        H264Encoder? encoder;
-        H264Decoder? decoder;
+        IRemoteCaptureSource? capture;
+        IRemoteVideoEncoder? encoder;
+        IRemoteVideoDecoder? decoder;
 
         lock (_gate)
         {
@@ -475,10 +699,12 @@ public sealed class RemoteDesktopSession : IDisposable
             // Before anything else: a session that ends mid-chord must not
             // leave the host holding keys. A machine with Alt stuck behaves as
             // if possessed, and the user's first instinct is to blame their
-            // keyboard.
+            // keyboard. The grant goes first, so that nothing still arriving can
+            // press a key again behind it.
+            _grant.End();
+            OnInputArmedChanged?.Invoke(false);
             _injector?.ReleaseEverything();
             _injector = null;
-            OnInputArmedChanged?.Invoke(false);
 
             // Capture stops FIRST — a host whose screen is still being read
             // after they pressed Stop is the worst possible ordering bug — but
@@ -489,6 +715,7 @@ public sealed class RemoteDesktopSession : IDisposable
             // converter at the end of every session: the loop was still using
             // what had just been freed.
             _capturing = false;
+            _stopCapture.Set();
 
             capture = _capture; _capture = null;
             encoder = _encoder; _encoder = null;
@@ -497,7 +724,6 @@ public sealed class RemoteDesktopSession : IDisposable
             _presenter?.Clear();
             _presenter = null;
 
-            _grant.End();
             CurrentMode = null;
             _startedAt = null;
         }

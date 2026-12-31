@@ -58,9 +58,13 @@ public sealed class RemoteInviteEnvironment
     /// Writes one JSON frame to a peer, one-shot.
     public required Action<byte[], string> Send { get; init; }
 
-    /// Connects, writes media_attach, and hands back the still-open connection —
-    /// or null. It speaks binary media framing from that point on.
-    public required Func<string, byte[], object?> AttachOutbound { get; init; }
+    /// Connects, writes media_attach, and answers with the still-open connection
+    /// — or null. It speaks binary media framing from that point on.
+    ///
+    /// Answers later rather than returning: connecting to a machine that has
+    /// just vanished waits for as long as the timeout allows, and the accept
+    /// that leads here is handled on the UI thread.
+    public required Action<string, byte[], Action<object?>> AttachOutbound { get; init; }
 
     public required Func<string> OwnPublicKeyB64 { get; init; }
     public required Func<string> OwnUsername { get; init; }
@@ -68,12 +72,16 @@ public sealed class RemoteInviteEnvironment
     public required Func<RemoteDesktopMode> Mode { get; init; }
     public required Func<IReadOnlyList<KnownContact>> Contacts { get; init; }
 
-    /// Whether a session is already live locally, whichever side started it.
+    /// Whether a session is already live locally, whichever side started it, or
+    /// about to be: starting, or accepted and waiting to be attached.
     public required Func<bool> HasLiveSession { get; init; }
     public required Func<RemoteSessionRegistry> Registry { get; init; }
 
-    /// Raise the consent prompt. Must call back exactly once.
+    /// Raise the consent prompt. Calls back once, unless it is dismissed first.
     public required Action<RemoteConsentRequest, Action<RemoteConsentOutcome>> PresentConsent { get; init; }
+
+    /// Take down the prompt for a session id, if it is still up.
+    public Action<string> DismissConsent { get; init; } = _ => { };
 
     /// The peer accepted and the media channel is up: show their screen.
     /// The object is the connection returned by AttachOutbound.
@@ -104,11 +112,15 @@ public sealed class RemoteInviteCoordinator
         public required string PeerName { get; init; }
         public required Key Ephemeral { get; init; }
         public CancellationTokenSource? Timer { get; set; }
+        /// The peer said yes and we are dialling them.
+        public bool IsConnecting { get; set; }
     }
 
     private readonly RemoteInviteEnvironment _env;
     private readonly object _gate = new();
     private PendingInvite? _pending;
+    /// Invites on screen waiting for an answer, and where each came from.
+    private readonly Dictionary<string, (string PeerKey, string PeerIP)> _prompting = [];
 
     /// Progress for the interface. Empty string means "nothing in flight".
     public Action<string>? OnStateChange { get; set; }
@@ -214,7 +226,7 @@ public sealed class RemoteInviteCoordinator
         PendingInvite invite;
         lock (_gate)
         {
-            if (_pending is null || _pending.SessionId != packet.SessionId)
+            if (_pending is null || _pending.SessionId != packet.SessionId || _pending.IsConnecting)
             {
                 // An accept for a session we are not waiting on. Nothing to tear
                 // down, and answering would confirm to an unknown sender that we
@@ -225,7 +237,20 @@ public sealed class RemoteInviteCoordinator
             }
             invite = _pending;
         }
-        ClearPending();
+        // Something else started while they were deciding: we agreed to share our
+        // own screen, say. There is one session here, so this one is withdrawn
+        // rather than connected and then refused.
+        if (_env.HasLiveSession())
+        {
+            CancelInvite();
+            return;
+        }
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_pending, invite) || invite.IsConnecting) return;
+            invite.IsConnecting = true;
+            invite.Timer?.Cancel();
+        }
 
         try
         {
@@ -249,6 +274,7 @@ public sealed class RemoteInviteCoordinator
         }
         catch (Exception ex)
         {
+            TakePending(invite);
             LanLogger.Remote("error", peer: ip, sessionId: packet.SessionId,
                              reason: $"accept handling failed: {ex.Message}");
             OnStateChange?.Invoke("Could not start the session.");
@@ -277,13 +303,28 @@ public sealed class RemoteInviteCoordinator
         };
         byte[] frame = FrameCodec.Encode(attach);
 
-        object? connection = _env.AttachOutbound(address, frame);
-        if (connection is null)
+        _env.AttachOutbound(address, frame, connection =>
         {
-            OnStateChange?.Invoke($"Could not reach {invite.PeerName}.");
-            return;
-        }
+            if (!TakePending(invite))
+            {
+                // Cancelled, or replaced by another invite, while it was
+                // connecting. The connection is ours, so it is ours to close.
+                (connection as IDisposable)?.Dispose();
+                return;
+            }
+            if (connection is null)
+            {
+                LanLogger.Remote("attach_failed", peer: address, sessionId: invite.SessionId);
+                OnStateChange?.Invoke($"Could not reach {invite.PeerName}.");
+                return;
+            }
+            Attached(connection, invite, keys, address);
+        });
+    }
 
+    private void Attached(object connection, PendingInvite invite, RemoteSessionKeys keys,
+                          string address)
+    {
         LanLogger.Remote("attach_sent", peer: address, sessionId: invite.SessionId);
         OnStateChange?.Invoke($"Connected to {invite.PeerName}.");
 
@@ -301,7 +342,8 @@ public sealed class RemoteInviteCoordinator
         PendingInvite invite;
         lock (_gate)
         {
-            if (_pending is null || _pending.SessionId != packet.SessionId) return;
+            if (_pending is null || _pending.SessionId != packet.SessionId
+                || _pending.IsConnecting) return;
             invite = _pending;
         }
         ClearPending();
@@ -333,7 +375,7 @@ public sealed class RemoteInviteCoordinator
         PendingInvite invite;
         lock (_gate)
         {
-            if (_pending is null || _pending.SessionId != sessionId) return;
+            if (_pending is null || _pending.SessionId != sessionId || _pending.IsConnecting) return;
             invite = _pending;
         }
         ClearPending();
@@ -357,6 +399,17 @@ public sealed class RemoteInviteCoordinator
         invite.Ephemeral.Dispose();
         SendEnd(invite.SessionId, invite.PeerIP, RemoteStopReason.UserStopped);
         OnStateChange?.Invoke("");
+    }
+
+    /// True once, and only while this is still the invite we are waiting on.
+    private bool TakePending(PendingInvite invite)
+    {
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_pending, invite)) return false;
+            ClearPending();
+            return true;
+        }
     }
 
     private void ClearPending()
@@ -423,6 +476,19 @@ public sealed class RemoteInviteCoordinator
             decision.Trust,
             _env.Now().AddSeconds(RemoteConsentRequest.DefaultTimeoutSeconds));
 
+        // One prompt per peer. The same invite again is ignored, and a newer one
+        // replaces theirs: whatever they asked before, they are no longer waiting
+        // on it, and a peer that could stack prompts could paper the screen.
+        List<string> older;
+        lock (_gate)
+        {
+            if (_prompting.ContainsKey(sessionId)) return;
+            older = _prompting.Where(p => p.Value.PeerKey == peerKey).Select(p => p.Key).ToList();
+            foreach (string id in older) _prompting.Remove(id);
+            _prompting[sessionId] = (peerKey, ip);
+        }
+        foreach (string id in older) _env.DismissConsent(id);
+
         _env.PresentConsent(request, outcome => FinishConsent(outcome, packet, body, ip));
     }
 
@@ -432,9 +498,25 @@ public sealed class RemoteInviteCoordinator
         string sessionId = packet.SessionId;
         string peerKey = packet.SenderPublicKeyB64;
 
+        // Gone from the list means they withdrew it, and there is nobody left to
+        // answer.
+        lock (_gate)
+        {
+            if (!_prompting.Remove(sessionId)) return;
+        }
+
         if (outcome.Kind != RemoteConsentOutcomeKind.Accepted)
         {
             SendDecline(sessionId, ip, outcome.Reason);
+            return;
+        }
+
+        // Asked again, because the answer can be most of a minute old. Two
+        // prompts can be up at once, and only the first Allow may lead to a
+        // session.
+        if (_env.HasLiveSession())
+        {
+            SendDecline(sessionId, ip, RemoteDeclineReason.Busy);
             return;
         }
 
@@ -481,13 +563,17 @@ public sealed class RemoteInviteCoordinator
                 return;
             }
 
-            _env.Send(frame, ip);
-            LanLogger.Remote("accept_sent", peer: ip, sessionId: sessionId);
-
             // Capture does not start here. It starts when they attach, so a
             // viewer that never arrives never causes this screen to be read:
             // the window simply expires.
+            //
+            // Before the send, for the same reason as the window: their attach
+            // is handled on another thread, and one that finds nothing armed is
+            // refused.
             _env.ArmHosting(sessionId, packet.Sender, ip);
+
+            _env.Send(frame, ip);
+            LanLogger.Remote("accept_sent", peer: ip, sessionId: sessionId);
         }
         catch (Exception ex)
         {
@@ -500,6 +586,28 @@ public sealed class RemoteInviteCoordinator
         {
             ephemeral?.Dispose();
         }
+    }
+
+    /// <summary>
+    /// The peer ended a session that had not started yet. Takes down the prompt
+    /// they are no longer waiting on.
+    /// </summary>
+    /// <remarks>
+    /// A remote_end is not encrypted and session ids travel in the clear, so it
+    /// counts only from the device that sent the invite, at the address it came
+    /// from. Otherwise anyone on the network could close the prompt.
+    /// </remarks>
+    public void HandleEnd(RemoteControlPacket packet, string ip)
+    {
+        lock (_gate)
+        {
+            if (!_prompting.TryGetValue(packet.SessionId, out var prompt)
+                || prompt.PeerKey != packet.SenderPublicKeyB64 || prompt.PeerIP != ip) return;
+            _prompting.Remove(packet.SessionId);
+        }
+        LanLogger.Remote("invite_withdrawn", peer: ip, sessionId: packet.SessionId,
+                         reason: packet.Reason ?? "");
+        _env.DismissConsent(packet.SessionId);
     }
 
     // ---- Outbound helpers --------------------------------------------------

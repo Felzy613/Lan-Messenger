@@ -188,6 +188,9 @@ untestable; everything above it runs against in-memory doubles. See
 | `src/macos/LanMessenger/Core/Networking/Media/RemoteAuditEntry.swift` | The audit record, stored as a `__REMOTE__:` marker prefix on an ordinary history entry so the history format is unchanged. Decodes tolerantly: a record from a newer build yields nil rather than taking the conversation down. |
 | `src/macos/LanMessenger/Core/Networking/Media/MediaControlMessage.swift` | The control sub-channel codec: every `t` in PROTOCOL.md's table, sorted-key canonical JSON, a 64 KiB cap separate from the media frame cap, and an unknown `t` that decodes rather than faults. Also `VideoConfig`, `RemoteHostState` and `RemoteSessionStats`. |
 | `src/macos/LanMessenger/Core/Networking/Media/RemoteInputGeometry.swift` | Normalized [0,1] pointer positions to `CGEvent`'s global top-left point space, with clamping treated as the trust boundary it is. |
+| `src/macos/LanMessenger/Core/Networking/Media/RemoteHeldInput.swift` | What the viewer has told the host is down. Decides that a press in the letterbox bars is ignored and its release never is, and what to lift when focus leaves. |
+| `src/macos/LanMessenger/Core/Networking/Media/KeyframeRequestLimiter.swift` | At most one keyframe a second, whoever asks. A request inside that second is delayed, never lost. |
+| `src/macos/LanMessenger/Core/Networking/Media/RemoteChannelConnector.swift` | Opens the viewer's media connection off the main actor, in six seconds at most. |
 
 ## macOS Persistence Layer
 
@@ -303,6 +306,11 @@ untestable; everything above it runs against in-memory doubles. See
 | `src/macos/LanMessengerTests/RemoteAuditTests.swift` | Audit storage round-trips, tolerance of malformed and future records, the prose each event produces, and that the marker prefixes cannot collide. Includes a skipped render generator. |
 | `src/macos/LanMessengerTests/MediaControlMessageTests.swift` | The control codec against `media_control_vector.json`, plus forward compatibility and hostile input. |
 | `src/macos/LanMessengerTests/RemoteInputGeometryTests.swift` | Coordinate mapping and the clamping that stops a peer putting the cursor on a display it was never shown. |
+| `src/macos/LanMessengerTests/RemoteHeldInputTests.swift` | Presses, releases outside the picture, modifiers and lifting everything. The Windows suite uses the same cases. |
+| `src/macos/LanMessengerTests/RemoteInputCaptureTests.swift` | The capture view with real `NSEvent`s: a drag that ends in the bars, and focus leaving by either notification. |
+| `src/macos/LanMessengerTests/RemoteInputInjectorTests.swift` | Events the injector posts, into a list instead of the system: display origin and scale, scroll signs and fractions, buttons lifted at the end. |
+| `src/macos/LanMessengerTests/KeyframeRequestLimiterTests.swift` | The one-a-second limit and that a late request is not lost. |
+| `src/macos/LanMessengerTests/RemoteChannelConnectorTests.swift` | Connecting is bounded, off the main thread, and closes what it opened when it fails. |
 | `src/macos/LanMessengerTests/media_control_vector.json` | Shared control-channel vector: thirteen messages, the exact bytes both platforms must produce. Present in both test directories. |
 | `src/macos/LanMessengerTests/TestMediaLinks.swift` | In-memory `MediaLink` doubles. Not tests — the seam that makes everything above the socket exercisable without binding a port. |
 | `src/macos/LanMessengerTests/known_good_exchange.json` | Cross-platform crypto/framing/history test vectors. |
@@ -390,6 +398,11 @@ them honest. See [REMOTE_DESKTOP.md](REMOTE_DESKTOP.md).
 | `src/windows-native/LanMessenger/Core/Networking/Media/MediaControlMessage.cs` | Mirror of the Swift control codec. Every object is written by hand with `Utf8JsonWriter` in sorted key order and `UnsafeRelaxedJsonEscaping`, because `System.Text.Json` sorts nothing and escapes `/` and non-ASCII where Foundation does not. |
 | `src/windows-native/LanMessenger/Core/Networking/Media/CaptureTargetSelector.cs` | Which GPU to capture from and which encoder to use, as pure functions of enumerated topology — so the decisions are tested against Optimus laptops, AMD boxes, Windows N SKUs and headless machines nobody here owns. Real hardware only proves the plumbing. |
 | `src/windows-native/LanMessenger/Core/Networking/Media/RemoteInputGeometry.cs` | Mirror of the Swift geometry, plus the SendInput absolute conversion: divisor is `width - 1`, and the virtual screen origin is subtracted. |
+| `src/windows-native/LanMessenger/Core/Networking/Media/RemoteHeldInput.cs` | Mirror of the Swift file, plus `SyncButtons`, because WinUI raises one press and one release however many buttons are used. |
+| `src/windows-native/LanMessenger/Core/Networking/Media/KeyframeRequestLimiter.cs` | Mirror of the Swift limiter. |
+| `src/windows-native/LanMessenger/Core/Networking/Media/RemoteChannelConnector.cs` | Mirror of the Swift connector. |
+| `src/windows-native/LanMessenger/Core/Networking/Media/CapturePacing.cs` | `FramePacer`, when to convert a picture and when to send one that was kept, and `CaptureRecovery`, how to retry a lost desktop and when to give up. No DXGI and no clock, so both are tested. |
+| `src/windows-native/LanMessenger/Core/Networking/Media/RemoteVideoParts.cs` | The interfaces a session sees its screen, encoder and decoder through, and `Nv12Layout`, which removes row padding. |
 | `src/windows-native/LanMessenger/Core/Networking/Media/DesktopDuplicator.cs` | DXGI Desktop Duplication. Paces by declining the colour conversion rather than by declining to acquire — `AcquireNextFrame` is already the correct wait, and `Thread.Sleep` rounds up to the 15.6ms timer granularity. Carries the shared display's origin, which the absolute-coordinate conversion needs. |
 | `src/windows-native/LanMessenger/Core/Networking/Media/ColorConverter.cs` | BGRA → NV12 and back, reusing one grown-on-demand buffer: a frame-sized allocation per frame lands on the Large Object Heap and took the process to 32GB of private commit in ten minutes. |
 | `src/windows-native/LanMessenger/Core/Networking/Media/H264Encoder.cs` | The Media Foundation encoder, with **both** drive loops. A hardware MFT is asynchronous and must be driven from its `IMFMediaEventGenerator`; calling `ProcessInput`/`ProcessOutput` at any other moment returns `E_UNEXPECTED` forever. Counts consecutive failures and raises `OnFatalError` rather than logging the same line 34,731 times. |
@@ -414,6 +427,7 @@ them honest. See [REMOTE_DESKTOP.md](REMOTE_DESKTOP.md).
 | Path | Purpose |
 |---|---|
 | `src/windows-native/LanMessenger/UI/RemoteDesktop/RemoteDesktopController.cs` | The one place a session is started, routed and stopped. Composes `OnClosed` rather than replacing it, and skips empty control frames — the keepalive is one. |
+| `src/windows-native/LanMessenger/UI/RemoteDesktop/RemoteDesktopShell.cs` | The windows, the dispatcher and the session guard behind one interface, so the controller's rules are tested without WinUI. |
 | `src/windows-native/LanMessenger/UI/RemoteDesktop/RemoteViewerWindow.xaml` | Viewer window XAML: the `Image` surface and the input-capture `Grid` over it. |
 | `src/windows-native/LanMessenger/UI/RemoteDesktop/RemoteViewerWindow.xaml.cs` | The viewer window and its `WriteableBitmap` presenter. Input is captured on a `Grid` over the `Image`, because an `Image` is not focusable and reports pointer coordinates in its own space. |
 | `src/windows-native/LanMessenger/UI/RemoteDesktop/RemoteConsentWindow.xaml` | Consent prompt XAML: peer name, fingerprint, countdown, Decline as the default button. |
@@ -538,6 +552,15 @@ them honest. See [REMOTE_DESKTOP.md](REMOTE_DESKTOP.md).
 | `src/windows-native/LanMessenger.Tests/RemoteInviteCoordinatorTests.cs` | Mirror of the Swift invite-exchange suite, including the registry snapshot at the moment `remote_accept` is written. |
 | `src/windows-native/LanMessenger.Tests/RemoteInputRecordTests.cs` | Mirror of the Swift record suite. The byte expectations are hand-computed from PROTOCOL.md, not captured from this implementation. |
 | `src/windows-native/LanMessenger.Tests/RemoteInputGeometryTests.cs` | Mirror of the Swift geometry suite, plus the virtual-desktop absolute conversion. |
+| `src/windows-native/LanMessenger.Tests/RemoteHeldInputTests.cs` | Mirror of the Swift suite, plus several buttons at once. |
+| `src/windows-native/LanMessenger.Tests/RemoteInputInjectorTests.cs` | What would go to `SendInput`: scroll signs and fractions, absolute positions, everything lifted at the end. |
+| `src/windows-native/LanMessenger.Tests/KeyframeRequestLimiterTests.cs` | Mirror of the Swift suite. |
+| `src/windows-native/LanMessenger.Tests/RemoteChannelConnectorTests.cs` | Mirror of the Swift suite. |
+| `src/windows-native/LanMessenger.Tests/CapturePacingTests.cs` | The pacer, the recovery schedule and the NV12 row copy. |
+| `src/windows-native/LanMessenger.Tests/RemoteDesktopFakes.cs` | A screen, an encoder, a decoder, windows and an in-memory connection for the two suites below. |
+| `src/windows-native/LanMessenger.Tests/RemoteDesktopSessionTests.cs` | The capture loop and the control channel: UAC, resolution changes, faults, the last frame of a burst, keyframes, revoke. |
+| `src/windows-native/LanMessenger.Tests/RemoteDesktopControllerTests.cs` | Whole sessions over an in-memory connection: every end tears down everything, a second viewer is refused, a prompt answers only for its session. |
+| `src/windows-native/LanMessenger.Tests/RemoteSessionGuardTests.cs` | That Windows accepts the request for sleep notifications. |
 | `src/windows-native/LanMessenger.Tests/HidKeyMapTests.cs` | The scan-code table and its inverse: no two usages sharing a code, and the extended flag carried through the round trip. |
 | `src/windows-native/LanMessenger.Tests/CaptureTargetSelectorTests.cs` | Nine machine topologies, only one of which we own. |
 | `src/windows-native/LanMessenger.Tests/MediaControlMessageTests.cs` | Mirror of the Swift control-codec suite, against the shared vector. |

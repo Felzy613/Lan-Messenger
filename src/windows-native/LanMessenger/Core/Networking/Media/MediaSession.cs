@@ -90,7 +90,7 @@ public sealed class MediaSession
         (_reader.FramesRead, _reader.BytesRead, _writer.FramesWritten, _writer.BytesWritten,
          _scheduler.DroppedVideoFrames, _scheduler.DroppedKeyframes);
 
-    private bool IsRunning { get { lock (_gate) return _running; } }
+    public bool IsRunning { get { lock (_gate) return _running; } }
 
     // ---- Lifecycle ---------------------------------------------------------
 
@@ -118,7 +118,13 @@ public sealed class MediaSession
     {
         lock (_gate)
         {
-            if (!_running) return;
+            if (!_running)
+            {
+                // Never started, so nothing is reading and nobody needs telling,
+                // but the connection is still this object's to close.
+                if (_readThread is null) _link.ShutdownAndClose();
+                return;
+            }
             _running = false;
         }
 

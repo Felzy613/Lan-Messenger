@@ -14,8 +14,16 @@ import Carbon.HIToolbox
 // of teardown (release capture, take down the indicator, send `remote_end`) in
 // one place instead of smeared across notification handlers.
 
+/// What a session needs from its guard. A seam so that a test running a whole
+/// session does not register a global hotkey on the machine it runs on.
 @MainActor
-final class RemoteSessionGuard {
+protocol RemoteSessionGuarding: AnyObject {
+    func arm(onStop: @escaping (RemoteStopReason) -> Void)
+    func disarm()
+}
+
+@MainActor
+final class RemoteSessionGuard: RemoteSessionGuarding {
 
     private var onStop: ((RemoteStopReason) -> Void)?
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []

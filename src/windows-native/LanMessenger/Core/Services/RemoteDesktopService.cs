@@ -103,6 +103,8 @@ public sealed class RemoteDesktopService
             case ValidatedRemoteEnd end:
                 LanLogger.Remote("session_end", peer: end.SenderIP, sessionId: end.Packet.SessionId,
                                  reason: end.Packet.Reason);
+                // Before there is a session it means the invite is withdrawn.
+                Invites?.HandleEnd(end.Packet, end.SenderIP);
                 Registry.Session(end.Packet.SessionId)?.Stop();
                 Registry.Cancel(end.Packet.SessionId);
                 break;

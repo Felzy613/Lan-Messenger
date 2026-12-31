@@ -18,7 +18,9 @@ namespace LanMessenger.Core.Networking.Media;
 //
 //   WM_HOTKEY            the reserved kill shortcut
 //   WM_WTSSESSION_CHANGE the workstation locking, or a fast user switch
-//   WM_POWERBROADCAST    the machine suspending
+//   WM_POWERBROADCAST    the machine suspending. Ordinarily a broadcast, and a
+//                        message-only window receives no broadcasts, so it has
+//                        to be asked for by window handle.
 //
 // A message-only window (HWND_MESSAGE as parent) never appears, never takes
 // focus and is not enumerated — it exists purely to receive these. Its own
@@ -29,7 +31,14 @@ namespace LanMessenger.Core.Networking.Media;
 // scar from one that did not — the failure is EntryPointNotFoundException at the
 // first call rather than at load, so it looks fine until the feature runs.
 
-public sealed class RemoteSessionGuard : IDisposable
+/// <summary>Ends a session from outside it: the kill shortcut, the lock screen, sleep.</summary>
+public interface IRemoteGuard : IDisposable
+{
+    bool HotkeyRegistered { get; }
+    void Arm(Action<RemoteStopReason> onStop);
+}
+
+public sealed class RemoteSessionGuard : IRemoteGuard
 {
     private const int WM_HOTKEY = 0x0312;
     private const int WM_WTSSESSION_CHANGE = 0x02B1;
@@ -43,6 +52,7 @@ public sealed class RemoteSessionGuard : IDisposable
     private const int PBT_APMSUSPEND = 0x4;
 
     private const int NOTIFY_FOR_THIS_SESSION = 0;
+    private const uint DEVICE_NOTIFY_WINDOW_HANDLE = 0;
     private const int HOTKEY_ID = 0xB0B;
     private const int ERROR_CLASS_ALREADY_EXISTS = 1410;
 
@@ -96,6 +106,10 @@ public sealed class RemoteSessionGuard : IDisposable
     /// The session is still stoppable from the indicator, but the guarantee is
     /// gone, so this is worth surfacing rather than swallowing.
     public bool HotkeyRegistered { get; private set; }
+    /// False when Windows would not tell this window about sleep. The watchdog
+    /// still ends the session, but only after the machine has woken up again.
+    public bool SuspendRegistered { get; private set; }
+    private IntPtr _suspendRegistration;
 
     /// Starts watching. Re-arming replaces the handler rather than stacking a
     /// second set of registrations.
@@ -144,6 +158,7 @@ public sealed class RemoteSessionGuard : IDisposable
             thread.Join(TimeSpan.FromSeconds(1));
         }
         HotkeyRegistered = false;
+        SuspendRegistered = false;
     }
 
     /// Called by the network layer when every usable interface has gone. Not a
@@ -228,6 +243,15 @@ public sealed class RemoteSessionGuard : IDisposable
             // screen, and then whatever is behind it when the host returns.
             WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
 
+            _suspendRegistration =
+                RegisterSuspendResumeNotification(hwnd, DEVICE_NOTIFY_WINDOW_HANDLE);
+            SuspendRegistered = _suspendRegistration != IntPtr.Zero;
+            if (!SuspendRegistered)
+            {
+                LanLogger.Remote("error",
+                    reason: $"no sleep notification ({Marshal.GetLastWin32Error()})");
+            }
+
             _ready.Set();
 
             while (GetMessageW(out MSG msg, IntPtr.Zero, 0, 0) > 0)
@@ -291,6 +315,11 @@ public sealed class RemoteSessionGuard : IDisposable
             case WM_DESTROY:
                 UnregisterHotKey(hwnd, HOTKEY_ID);
                 WTSUnRegisterSessionNotification(hwnd);
+                if (_suspendRegistration != IntPtr.Zero)
+                {
+                    UnregisterSuspendResumeNotification(_suspendRegistration);
+                    _suspendRegistration = IntPtr.Zero;
+                }
                 Guards.TryRemove(hwnd, out _);
                 PostQuitMessage(0);
                 return IntPtr.Zero;
@@ -372,6 +401,12 @@ public sealed class RemoteSessionGuard : IDisposable
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr RegisterSuspendResumeNotification(IntPtr hRecipient, uint flags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool UnregisterSuspendResumeNotification(IntPtr handle);
 
     [DllImport("wtsapi32.dll", SetLastError = true)]
     private static extern bool WTSRegisterSessionNotification(IntPtr hWnd, int dwFlags);

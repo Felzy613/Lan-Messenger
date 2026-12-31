@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 // The exchange that gets two machines to agree to share a screen.
@@ -49,19 +50,26 @@ final class RemoteInviteCoordinator {
     struct Environment {
         /// Writes one JSON frame to a peer, one-shot.
         var send: (Data, String) -> Void
-        /// Connects, writes `media_attach`, and returns the still-open
+        /// Connects, writes `media_attach`, and answers with the still-open
         /// descriptor — or -1. The socket speaks binary media framing after it.
-        var attachOutbound: (String, Data) -> Int32
+        ///
+        /// Answers later rather than returning: connecting to a machine that has
+        /// just vanished waits for as long as the timeout allows, and this runs
+        /// on the main actor.
+        var attachOutbound: (String, Data, @escaping @MainActor (Int32) -> Void) -> Void
         var ownPublicKeyB64: () -> String
         var ownUsername: () -> String
         var privateKey: () throws -> Curve25519.KeyAgreement.PrivateKey
         var mode: () -> RemoteDesktopMode
         var contacts: () -> [KnownContact]
-        /// Whether a session is already live locally, whichever side started it.
+        /// Whether a session is already live locally, whichever side started it,
+        /// or about to be: starting, or accepted and waiting to be attached.
         var hasLiveSession: () -> Bool
         var registry: () -> RemoteSessionRegistry
         /// Raise the consent prompt. Fires exactly once.
         var presentConsent: (RemoteConsentRequest, @escaping (RemoteConsentOutcome) -> Void) -> Void
+        /// Take down the prompt for a session id, if it is still up.
+        var dismissConsent: (String) -> Void = { _ in }
         /// The peer accepted and the media channel is up: show their screen.
         var startViewing: (String, String, MediaSession) -> Void
         /// We accepted: be ready to share this screen when they attach.
@@ -84,10 +92,14 @@ final class RemoteInviteCoordinator {
         let peerName: String
         let ephemeral: Curve25519.KeyAgreement.PrivateKey
         var timer: Task<Void, Never>?
+        /// The peer said yes and we are dialling them.
+        var isConnecting = false
     }
 
     private let env: Environment
     private var pending: PendingInvite?
+    /// Invites on screen waiting for an answer, and where each came from.
+    private var prompting: [String: (peerKey: String, peerIP: String)] = [:]
 
     /// Progress for the interface. Empty string means "nothing in flight".
     var onStateChange: ((String) -> Void)?
@@ -169,7 +181,8 @@ final class RemoteInviteCoordinator {
 
     /// The peer agreed. Derive the keys, then connect and upgrade.
     func handleAccept(_ packet: RemoteSessionPacket, from ip: String) {
-        guard let invite = pending, invite.sessionID == packet.sessionId else {
+        guard let invite = pending, invite.sessionID == packet.sessionId,
+              !invite.isConnecting else {
             // An accept for a session we are not waiting on. Nothing to tear
             // down, and answering would confirm to an unknown sender that we
             // are here.
@@ -177,7 +190,15 @@ final class RemoteInviteCoordinator {
                              reason: "no invite in flight for this session")
             return
         }
-        clearPending()
+        // Something else started while they were deciding: we agreed to share our
+        // own screen, say. There is one session here, so this one is withdrawn
+        // rather than connected and then refused.
+        guard !env.hasLiveSession() else {
+            cancelInvite()
+            return
+        }
+        invite.timer?.cancel()
+        pending?.isConnecting = true
 
         do {
             let body = try openSealedBody(packet, peerKey: invite.peerKey)
@@ -198,6 +219,7 @@ final class RemoteInviteCoordinator {
             // to, which DHCP may have handed to someone else since.
             try attachAndView(invite: invite, keys: keys, address: ip)
         } catch {
+            clearPending()
             NetLogger.remote(event: "error", peer: ip, sessionID: packet.sessionId,
                              reason: "accept handling failed: \(error)")
             onStateChange?("Could not start the session.")
@@ -216,12 +238,26 @@ final class RemoteInviteCoordinator {
                                          port: 54232)
         let frame = try FrameCodec.encode(attach)
 
-        let socket = env.attachOutbound(address, frame)
-        guard socket >= 0 else {
-            onStateChange?("Could not reach \(invite.peerName).")
-            return
+        env.attachOutbound(address, frame) { [weak self] socket in
+            guard let self, self.pending?.sessionID == invite.sessionID else {
+                // Cancelled, or replaced by another invite, while it was
+                // connecting. The descriptor is ours, so it is ours to close.
+                if socket >= 0 { Darwin.close(socket) }
+                return
+            }
+            self.clearPending()
+            guard socket >= 0 else {
+                NetLogger.remote(event: "attach_failed", peer: address,
+                                 sessionID: invite.sessionID)
+                self.onStateChange?("Could not reach \(invite.peerName).")
+                return
+            }
+            self.attached(socket, invite: invite, keys: keys, address: address)
         }
+    }
 
+    private func attached(_ socket: Int32, invite: PendingInvite, keys: RemoteSessionKeys,
+                          address: String) {
         // From here the descriptor is ours and speaks binary media framing.
         let link = SocketMediaLink(adopting: socket, peerIP: address)
         let media = MediaSession(sessionID: invite.sessionID,
@@ -247,7 +283,8 @@ final class RemoteInviteCoordinator {
 
     /// The peer refused, or could not.
     func handleDecline(_ packet: RemoteControlPacket, from ip: String) {
-        guard let invite = pending, invite.sessionID == packet.sessionId else { return }
+        guard let invite = pending, invite.sessionID == packet.sessionId,
+              !invite.isConnecting else { return }
         clearPending()
 
         // An unknown token is a newer peer saying something sensible we have not
@@ -342,6 +379,16 @@ final class RemoteInviteCoordinator {
             trust: trust,
             expiresAt: env.now().addingTimeInterval(RemoteConsentRequest.defaultTimeout))
 
+        // One prompt per peer. The same invite again is ignored, and a newer one
+        // replaces theirs: whatever they asked before, they are no longer waiting
+        // on it, and a peer that could stack prompts could paper the screen.
+        guard prompting[sessionID] == nil else { return }
+        for (older, prompt) in prompting where prompt.peerKey == peerKey {
+            prompting[older] = nil
+            env.dismissConsent(older)
+        }
+        prompting[sessionID] = (peerKey, ip)
+
         // Answered inline rather than through a Task hop. The prompt is a
         // main-actor object and AppKit delivers its callbacks on the main
         // thread, so hopping only delays the answer — and it delays it past the
@@ -362,8 +409,20 @@ final class RemoteInviteCoordinator {
         let sessionID = packet.sessionId
         let peerKey = packet.senderPublicKeyB64
 
+        // Gone from the list means they withdrew it, and there is nobody left to
+        // answer.
+        guard prompting.removeValue(forKey: sessionID) != nil else { return }
+
         if case .declined(let reason) = outcome {
             sendDecline(sessionID: sessionID, to: ip, reason: reason)
+            return
+        }
+
+        // Asked again, because the answer can be most of a minute old. Two
+        // prompts can be up at once, and only the first Allow may lead to a
+        // session.
+        guard !env.hasLiveSession() else {
+            sendDecline(sessionID: sessionID, to: ip, reason: .busy)
             return
         }
 
@@ -422,6 +481,21 @@ final class RemoteInviteCoordinator {
             env.registry().cancel(sessionID: sessionID)
             sendDecline(sessionID: sessionID, to: ip, reason: .declined)
         }
+    }
+
+    /// The peer ended a session that had not started yet. Takes down the prompt
+    /// they are no longer waiting on.
+    ///
+    /// A `remote_end` is not encrypted and session ids travel in the clear, so
+    /// it counts only from the device that sent the invite, at the address it
+    /// came from. Otherwise anyone on the network could close the prompt.
+    func handleEnd(_ packet: RemoteControlPacket, from ip: String) {
+        guard let prompt = prompting[packet.sessionId],
+              prompt.peerKey == packet.senderPublicKeyB64, prompt.peerIP == ip else { return }
+        prompting[packet.sessionId] = nil
+        NetLogger.remote(event: "invite_withdrawn", peer: ip, sessionID: packet.sessionId,
+                         reason: packet.reason)
+        env.dismissConsent(packet.sessionId)
     }
 
     // MARK: - Outbound helpers
