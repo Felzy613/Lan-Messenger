@@ -9,6 +9,8 @@ namespace LanMessenger.Tests;
 public class PacketValidatorTests
 {
     private const string OwnKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    private const string PeerKey = "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=";
+    private const string GoodId = "aabbccddeeff00112233445566778899";
 
     // MARK: - Self-suppression
 
@@ -18,7 +20,7 @@ public class PacketValidatorTests
         var dict = new Dictionary<string, object?>
         {
             ["type"]                  = "text",
-            ["message_id"]            = "aabbcc",
+            ["message_id"]            = GoodId,
             ["timestamp"]             = 1.0,
             ["sender"]                = "Alice",
             ["sender_public_key_b64"] = OwnKey,
@@ -39,7 +41,7 @@ public class PacketValidatorTests
             Type         = "discovery",
             Username     = "Alice",
             Port         = 54232,
-            PublicKeyB64 = "other_key==",
+            PublicKeyB64 = PeerKey,
             Ips          = ["10.0.0.1"],
         };
         var data = JsonSerializer.SerializeToUtf8Bytes(pkt);
@@ -56,10 +58,10 @@ public class PacketValidatorTests
         var dict = new Dictionary<string, object?>
         {
             ["type"]                  = "text",
-            ["message_id"]            = "aabbcc112233",
+            ["message_id"]            = GoodId,
             ["timestamp"]             = 1700000000.0,
             ["sender"]                = "Bob",
-            ["sender_public_key_b64"] = "other_key==",
+            ["sender_public_key_b64"] = PeerKey,
             ["port"]                  = 54232,
             ["nonce"]                 = Convert.ToBase64String(new byte[12]),
             ["ciphertext"]            = Convert.ToBase64String(new byte[20]),
@@ -77,10 +79,10 @@ public class PacketValidatorTests
         var dict = new Dictionary<string, object?>
         {
             ["type"]                  = "text",
-            ["message_id"]            = "aabbcc",
+            ["message_id"]            = GoodId,
             ["timestamp"]             = 1.0,
             ["sender"]                = "Bob",
-            ["sender_public_key_b64"] = "other==",
+            ["sender_public_key_b64"] = PeerKey,
             ["port"]                  = 54232,
             ["nonce"]                 = Convert.ToBase64String(new byte[11]), // wrong: 11 bytes, not 12
             ["ciphertext"]            = Convert.ToBase64String(new byte[20]),
@@ -96,11 +98,11 @@ public class PacketValidatorTests
         var dict = new Dictionary<string, object?>
         {
             ["type"]                  = "file_start",
-            ["transfer_id"]           = "aabb",
+            ["transfer_id"]           = GoodId,
             ["filename"]              = "test.zip",
             ["size"]                  = (long)(2L * 1024 * 1024 * 1024 + 1), // > 2 GiB
             ["sender"]                = "Bob",
-            ["sender_public_key_b64"] = "other==",
+            ["sender_public_key_b64"] = PeerKey,
             ["port"]                  = 54232,
         };
         var data = JsonSerializer.SerializeToUtf8Bytes(dict);
@@ -114,11 +116,11 @@ public class PacketValidatorTests
         var dict = new Dictionary<string, object?>
         {
             ["type"]                  = "file_start",
-            ["transfer_id"]           = "aabb",
+            ["transfer_id"]           = GoodId,
             ["filename"]              = "test.zip",
             ["size"]                  = (long)(-1),
             ["sender"]                = "Bob",
-            ["sender_public_key_b64"] = "other==",
+            ["sender_public_key_b64"] = PeerKey,
             ["port"]                  = 54232,
         };
         var data = JsonSerializer.SerializeToUtf8Bytes(dict);
@@ -208,7 +210,7 @@ public class PacketValidatorTests
 
     private static byte[] RemoteJson(string type, string sessionId = GoodSessionId,
                                      string? nonce = null, string? reason = null,
-                                     string senderKey = "cGVlci1rZXk=")
+                                     string senderKey = PeerKey)
     {
         var fields = new List<string>
         {

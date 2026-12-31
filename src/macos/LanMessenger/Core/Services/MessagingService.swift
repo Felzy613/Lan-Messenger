@@ -104,6 +104,8 @@ final class MessagingService {
         peerRelayIdHash: String? = nil,
         replyTo: MessageEntry? = nil
     ) {
+        // Typed text can start with a marker too, and history cannot tell.
+        let text = MessageBody.plain(text)
         let messageId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let timestamp = Date().timeIntervalSince1970
         let aad = Data(messageId.utf8)
@@ -485,12 +487,14 @@ final class MessagingService {
         }
 
         onPeerAddressProven?(peer, ip, pkt.sender)
-        let text = String(data: plaintext, encoding: .utf8) ?? ""
+        let text = MessageBody.received(String(data: plaintext, encoding: .utf8) ?? "")
 
         // If the packet didn't include a preview but we have the original in history, fill it in.
-        var preview = pkt.replyToPreview
-        var replyToSender = pkt.replyToSender
-        if let replyId = pkt.replyToMessageId, preview == nil {
+        var preview = MessageBody.receivedPreview(pkt.replyToPreview)
+        var replyToSender = MessageBody.receivedPreview(pkt.replyToSender)
+        // Saved with the message, so nothing but an id. The message itself is kept.
+        let replyToId = pkt.replyToMessageId.flatMap { WireID.isValid($0) ? $0 : nil }
+        if let replyId = replyToId, preview == nil {
             if let orig = HistoryStore.shared.entries(forPeer: peer).first(where: { $0.messageId == replyId }) {
                 preview = Self.replyPreviewText(for: orig)
                 replyToSender = orig.sender
@@ -505,7 +509,7 @@ final class MessagingService {
             messageId: pkt.messageId,
             status: "",
             readReceiptSent: false,
-            replyToMessageId: pkt.replyToMessageId,
+            replyToMessageId: replyToId,
             replyToPreview: preview,
             replyToSender: replyToSender
         )
@@ -553,7 +557,7 @@ final class MessagingService {
             NetLogger.warn("Edit", "decrypt failed for inbound edit msgId=\(pkt.messageId) peer=\(ip)")
             return
         }
-        let newText = String(data: plaintext, encoding: .utf8) ?? ""
+        let newText = MessageBody.received(String(data: plaintext, encoding: .utf8) ?? "")
         // Decrypted, so the key is proven: only this device's own conversation
         // is searched, and within it only its incoming messages.
         let peer = pkt.senderPublicKeyB64
@@ -579,15 +583,16 @@ final class MessagingService {
     private func applyRelayControl(_ envelope: RelayControlEnvelope, peer: String) {
         switch envelope.op {
         case .edit:
-            guard let newText = envelope.text,
+            let editedAt = WireTimestamp.usable(envelope.at, else: Date().timeIntervalSince1970)
+            guard let newText = envelope.text.map(MessageBody.received),
                   HistoryStore.shared.applyEdit(
                     messageId: envelope.target, peer: peer, newText: newText,
-                    editedAt: envelope.at, requireIncoming: true) else {
+                    editedAt: editedAt, requireIncoming: true) else {
                 NetLogger.info("Relay", "ignored relayed edit target=\(envelope.target) peer=\(peer.prefix(8)) — no editable incoming message")
                 return
             }
             NetLogger.info("Relay", "applied relayed edit target=\(envelope.target) peer=\(peer.prefix(8))")
-            onMessageEdited?(peer, envelope.target, newText, envelope.at)
+            onMessageEdited?(peer, envelope.target, newText, editedAt)
 
         case .delete:
             guard HistoryStore.shared.markDeleted(
@@ -760,9 +765,11 @@ final class MessagingService {
 
         let entry = MessageEntry(
             sender: msg.senderUsername,
-            text: text,
+            text: MessageBody.received(text),
             incoming: true,
-            timestamp: msg.timestamp,
+            // A record cannot be refused the way a packet is: the sender has
+            // gone, and this is the only copy. Keep the message, date it now.
+            timestamp: WireTimestamp.usable(msg.timestamp, else: Date().timeIntervalSince1970),
             messageId: msg.messageId,
             status: "",
             readReceiptSent: false,

@@ -61,7 +61,8 @@ struct MessageEntry: Codable, Identifiable {
         self.sender = sender
         self.text = text
         self.incoming = incoming
-        self.timestamp = timestamp
+        // One date that cannot be encoded fails every save after it.
+        self.timestamp = WireTimestamp.usable(timestamp, else: 0)
         self.messageId = messageId
         self.status = status
         self.readReceiptSent = readReceiptSent
@@ -71,7 +72,7 @@ struct MessageEntry: Codable, Identifiable {
         self.deliveryPath = deliveryPath
         self.deleted = deleted
         self.edited = edited
-        self.editedAt = editedAt
+        self.editedAt = editedAt.flatMap { WireTimestamp.isValid($0) ? $0 : nil }
         self._stableId = UUID().uuidString  // generated once; stable for lifetime of this instance
     }
 
@@ -80,7 +81,7 @@ struct MessageEntry: Codable, Identifiable {
         sender = try c.decode(String.self, forKey: .sender)
         text = try c.decode(String.self, forKey: .text)
         incoming = try c.decode(Bool.self, forKey: .incoming)
-        timestamp = try c.decode(Double.self, forKey: .timestamp)
+        timestamp = WireTimestamp.usable(try c.decode(Double.self, forKey: .timestamp), else: 0)
         messageId = try c.decodeIfPresent(String.self, forKey: .messageId)
         status = try c.decode(String.self, forKey: .status)
         readReceiptSent = try c.decode(Bool.self, forKey: .readReceiptSent)
@@ -91,7 +92,22 @@ struct MessageEntry: Codable, Identifiable {
         deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted) ?? false
         edited = try c.decodeIfPresent(Bool.self, forKey: .edited) ?? false
         editedAt = try c.decodeIfPresent(Double.self, forKey: .editedAt)
+            .flatMap { WireTimestamp.isValid($0) ? $0 : nil }
         _stableId = UUID().uuidString  // generated once at decode time; stable for the session
+        if isForgedRecord { text = MessageBody.plain(text) }
+    }
+
+    /// A marked text this app cannot have written, so it came from a peer (or the
+    /// keyboard) through a version that stored text as it arrived. Shown as the
+    /// ordinary message it is. A forged attachment sent as a plain LAN message
+    /// looks exactly like a real one and is not caught here.
+    private var isForgedRecord: Bool {
+        if RemoteAuditEntry.isAudit(text) {
+            // See `RemoteAuditEntry.historyEntry(at:)`: never incoming, never an id.
+            return incoming || messageId != nil
+        }
+        // Attachments are never edited, relayed, or sent as a reply.
+        return edited || (incoming && (deliveryPath != nil || replyToMessageId != nil || replyToPreview != nil))
     }
 
     // Matches entries without relying on messageId equality alone — useful for
@@ -356,6 +372,8 @@ final class HistoryStore {
                    editedAt: Double,
                    requireIncoming: Bool) -> Bool {
         guard var entries = history[peer] else { return false }
+        // Nor may an edit turn a message into one of those records.
+        let newText = MessageBody.plain(newText)
         var changed = false
         for i in entries.indices where entries[i].messageId == messageId {
             let e = entries[i]

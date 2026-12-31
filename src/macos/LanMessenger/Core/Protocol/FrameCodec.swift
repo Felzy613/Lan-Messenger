@@ -27,6 +27,9 @@ enum FrameCodec {
 
     // Encode a raw [String: Any] dict as a length-prefixed frame.
     static func encodeDict(_ dict: [String: Any]) throws -> Data {
+        // Raises an Objective-C exception, which `try` does not catch, for
+        // anything JSON cannot hold, such as an infinite number.
+        guard JSONSerialization.isValidJSONObject(dict) else { throw FrameCodecError.encodingFailed }
         let body = try JSONSerialization.data(withJSONObject: dict)
         guard body.count > 0 && body.count <= maxFrameSize else {
             throw FrameCodecError.frameTooLarge(body.count)
@@ -51,12 +54,40 @@ enum FrameCodec {
             throw FrameCodecError.frameTooLarge(length)
         }
 
-        var body = [UInt8](repeating: 0, count: length)
-        guard try readExact(stream: stream, buffer: &body, count: length) else {
-            return nil
+        return try readBody(length: length) { target in
+            let n = stream.read(target.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                                maxLength: target.count)
+            if n < 0 { throw FrameCodecError.connectionClosed }
+            return n
+        }
+    }
+
+    /// Reads `length` bytes into a buffer that grows as they arrive.
+    ///
+    /// The length is only what the sender says. Allocating all of it first let
+    /// four bytes from anybody cost 50 MiB. `read` fills as much of the given
+    /// space as it can and returns the count, or 0 for a closed connection, which
+    /// makes the result nil.
+    static func readBody(length: Int,
+                         read: (UnsafeMutableRawBufferPointer) throws -> Int) rethrows -> Data? {
+        var body = [UInt8]()
+        var filled = 0
+        while filled < length {
+            if filled == body.count {
+                let step = min(length - filled, max(firstRead, body.count))
+                body.append(contentsOf: repeatElement(0, count: step))
+            }
+            let n = try body.withUnsafeMutableBytes { buffer in
+                try read(UnsafeMutableRawBufferPointer(rebasing: buffer[filled...]))
+            }
+            guard n > 0 else { return nil }
+            filled += n
         }
         return Data(body)
     }
+
+    // Holds a whole file chunk, the frame that arrives most often.
+    private static let firstRead = 128 * 1024
 
     // Parse a frame body into a [String: Any] dict.
     static func parseJSON(from data: Data) throws -> [String: Any] {

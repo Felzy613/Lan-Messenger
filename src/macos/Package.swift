@@ -52,6 +52,7 @@ let package = Package(
                 .copy("media_control_vector.json"),
                 .copy("avatar_palette_vector.json"),
                 .copy("peer_id_vector.json"),
+                .copy("inbound_packet_vector.json"),
             ]
         ),
     ]

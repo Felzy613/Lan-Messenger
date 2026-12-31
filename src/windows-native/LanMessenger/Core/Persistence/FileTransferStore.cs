@@ -43,10 +43,13 @@ public sealed class FileTransferStore
         string senderIP, string senderPublicKeyB64, string inboxDir)
     {
         var safe = PacketValidator.SanitizeFilename(filename);
-        Directory.CreateDirectory(inboxDir);
-        var tempPath = Path.Combine(inboxDir, $"{transferId}_{safe}.part");
         try
         {
+            Directory.CreateDirectory(inboxDir);
+            var tempPath = Path.Combine(inboxDir, $"{transferId}_{safe}.part");
+            // Both halves came from the peer: a separator in either would create
+            // or empty a file outside the inbox.
+            if (!IsDirectlyIn(inboxDir, tempPath)) return null;
             var stream = File.Create(tempPath);
             var transfer = new IncomingTransfer
             {
@@ -64,6 +67,11 @@ public sealed class FileTransferStore
         }
         catch { return null; }
     }
+
+    private static bool IsDirectlyIn(string dir, string path) =>
+        string.Equals(Path.GetDirectoryName(Path.GetFullPath(path)),
+                      Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir)),
+                      StringComparison.OrdinalIgnoreCase);
 
     public void AppendChunk(byte[] data, TransferKey key)
     {

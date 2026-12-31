@@ -1,5 +1,6 @@
 using LanMessenger.Core.Networking.Media;
 using LanMessenger.Core.Persistence;
+using LanMessenger.Core.Protocol;
 using LanMessenger.Core.Services;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -99,8 +100,9 @@ public sealed class MessageRowViewModel : INotifyPropertyChanged
     public static MessageRowViewModel From(IReadOnlyList<MessageEntry> allEntries, int index)
     {
         var e = allEntries[index];
-        var isFile  = e.Text.StartsWith("__FILE__:");
-        var path    = isFile ? e.Text["__FILE__:".Length..] : "";
+        // Null for a path no attachment of ours can have: such a row shows a file
+        // name and nothing that would open, or even look at, the path.
+        var path    = AttachmentPath.Of(e);
         var isAudit = RemoteAuditRecord.IsAudit(e.Text);
 
         // Resolve the file path of the replied-to message so the bubble can
@@ -109,8 +111,7 @@ public sealed class MessageRowViewModel : INotifyPropertyChanged
         if (e.ReplyToMessageId is { Length: > 0 } replyId)
         {
             var orig = allEntries.FirstOrDefault(x => x.MessageId == replyId);
-            if (orig is not null && orig.Text.StartsWith("__FILE__:"))
-                replyFilePath = orig.Text["__FILE__:".Length..];
+            if (orig is not null) replyFilePath = AttachmentPath.Of(orig);
         }
 
         var prevIncoming = index > 0 ? allEntries[index - 1].Incoming : !e.Incoming;
@@ -122,8 +123,8 @@ public sealed class MessageRowViewModel : INotifyPropertyChanged
             Incoming  = e.Incoming,
             Timestamp = FormatTimestamp(e.Timestamp),
             Status    = e.Status,
-            IsFile    = isFile,
-            FilePath  = path,
+            IsFile    = path is not null,
+            FilePath  = path ?? "",
             MessageId = e.MessageId,
             ReplyToMessageId  = e.ReplyToMessageId,
             ReplyToPreview    = e.ReplyToPreview,
@@ -143,7 +144,8 @@ public sealed class MessageRowViewModel : INotifyPropertyChanged
     /// record's sentence, or the message body.
     internal static string FormatText(MessageEntry e)
     {
-        if (e.Text.StartsWith("__FILE__:")) return Path.GetFileName(e.Text["__FILE__:".Length..]);
+        if (e.Text.StartsWith(MessageBody.FileMarker, StringComparison.Ordinal))
+            return Path.GetFileName(e.Text[MessageBody.FileMarker.Length..]);
         if (RemoteAuditRecord.IsAudit(e.Text)) return RemoteAuditRecord.SummaryOf(e.Text);
         return e.Text;
     }

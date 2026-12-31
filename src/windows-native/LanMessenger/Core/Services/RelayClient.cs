@@ -1,10 +1,12 @@
 using LanMessenger.Core.Crypto;
 using LanMessenger.Core.Persistence;
+using LanMessenger.Core.Protocol;
 using NSec.Cryptography;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace LanMessenger.Core.Services;
@@ -144,6 +146,32 @@ public sealed class RelayClient
 
     // MARK: - Fetch pending messages for this device
 
+    /// <summary>
+    /// Reads the mailbox one record at a time. Anyone who knows its address, which
+    /// every beacon carries, can leave a record in it; one that does not decode
+    /// used to hold back every other message until it expired 72 hours later.
+    /// </summary>
+    public static List<RelayPendingMessage> DecodePending(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var messages = new List<RelayPendingMessage>();
+        var skipped  = 0;
+        foreach (var record in doc.RootElement.EnumerateArray())
+        {
+            RelayPendingMessage? msg = null;
+            try { msg = record.Deserialize<RelayPendingMessage>(); }
+            catch (JsonException) { }
+            // A JSON null reaches a non-nullable property without complaint.
+            if (msg is { CiphertextB64: not null, NonceB64: not null, SenderUsername: not null,
+                         SenderPublicKeyB64: not null } && WireId.IsValid(msg.MessageId))
+                messages.Add(msg);
+            else
+                skipped++;
+        }
+        if (skipped > 0) LanLogger.Warn("Relay", $"skipped {skipped} unreadable mailbox record(s)");
+        return messages;
+    }
+
     /// Fetches all messages waiting in the cloud relay inbox for this device.
     public async Task<List<RelayPendingMessage>> FetchPendingAsync()
     {
@@ -159,8 +187,7 @@ public sealed class RelayClient
                 LanLogger.Warn("Relay", $"fetchPending → HTTP {(int)resp.StatusCode}");
                 return [];
             }
-            var msgs = await resp.Content.ReadFromJsonAsync<List<RelayPendingMessage>>()
-                       ?? [];
+            var msgs = DecodePending(await resp.Content.ReadAsStringAsync());
             LanLogger.Info("Relay", $"fetchPending → {msgs.Count} message(s)");
             return msgs;
         }

@@ -158,6 +158,24 @@ actor RelayClient {
 
     // MARK: - Fetch pending messages for this device
 
+    /// Reads the mailbox one record at a time. Anyone who knows its address, which
+    /// every beacon carries, can leave a record in it; one that does not decode
+    /// used to hold back every other message until it expired 72 hours later.
+    static func decodePending(_ data: Data) throws -> [RelayPendingMessage] {
+        struct Record: Decodable {
+            let message: RelayPendingMessage?
+            init(from decoder: Decoder) throws {
+                message = try? RelayPendingMessage(from: decoder)
+            }
+        }
+        let records = try JSONDecoder().decode([Record].self, from: data)
+        let messages = records.compactMap(\.message).filter { WireID.isValid($0.messageId) }
+        if messages.count < records.count {
+            NetLogger.warn("Relay", "skipped \(records.count - messages.count) unreadable mailbox record(s)")
+        }
+        return messages
+    }
+
     /// Fetches all messages waiting in the cloud relay inbox for this device.
     /// Returns decoded relay messages ready to be dispatched through MessagingService.
     func fetchPending() async -> [RelayPendingMessage] {
@@ -183,7 +201,7 @@ actor RelayClient {
                 NetLogger.warn("Relay", "fetchPending → HTTP \(code)")
                 return []
             }
-            let msgs = try JSONDecoder().decode([RelayPendingMessage].self, from: data)
+            let msgs = try Self.decodePending(data)
             NetLogger.backend(
                 event: "response", service: "relay", operation: "pending",
                 httpStatus: code, durationMs: Self.elapsedMs(since: started),

@@ -185,7 +185,7 @@ public class MessageEditTests
     // MARK: - Packet validation
 
     private const string OwnKey  = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-    private const string PeerKey = "AQIDBA==";
+    private const string PeerKey = "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=";
 
     private static byte[] EditPacket(string messageId = "a3f1b2c4d5e6f7a8b9c0d1e2f3a4b5c6",
                                      int nonceBytes = 12)

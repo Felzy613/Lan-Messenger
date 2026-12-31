@@ -17,8 +17,10 @@ namespace LanMessenger.Tests;
 [TestClass]
 public class ProtocolCapabilityTests
 {
+    private const string PeerKey = "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=";
+
     private const string LegacyBeacon =
-        """{"type":"discovery","username":"Dave","port":54232,"public_key_b64":"AAAA","ips":["10.0.0.5"]}""";
+        $$"""{"type":"discovery","username":"Dave","port":54232,"public_key_b64":"{{PeerKey}}","ips":["10.0.0.5"]}""";
 
     private static DiscoveryPacket Decode(string json) =>
         JsonSerializer.Deserialize<DiscoveryPacket>(Encoding.UTF8.GetBytes(json))!;
@@ -63,7 +65,7 @@ public class ProtocolCapabilityTests
         foreach (var malformed in new[] { "\"remote-desktop-v1\"", "7", "{\"a\":1}", "null" })
         {
             var json =
-                $$"""{"type":"discovery","username":"Dave","port":54232,"public_key_b64":"AAAA","ips":[],"caps":{{malformed}}}""";
+                $$"""{"type":"discovery","username":"Dave","port":54232,"public_key_b64":"{{PeerKey}}","ips":[],"caps":{{malformed}}}""";
             var packet = Decode(json);
             Assert.AreEqual("Dave", packet.Username, $"caps={malformed} dropped the packet");
             Assert.IsFalse(packet.SupportsRemoteDesktop);

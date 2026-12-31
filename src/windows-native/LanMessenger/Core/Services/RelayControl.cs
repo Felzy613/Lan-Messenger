@@ -72,7 +72,9 @@ public sealed record RelayControlEnvelope(RelayControlOp Op, string Target, stri
         {
             return null;
         }
-        if (payload is null) return null;
+        // Swift's decoder refuses a number too large for a double; this one
+        // reads it as infinity.
+        if (payload is null || !double.IsFinite(payload.At)) return null;
 
         RelayControlOp op;
         switch (payload.Op)

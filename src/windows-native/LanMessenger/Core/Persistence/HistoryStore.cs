@@ -1,16 +1,26 @@
 using LanMessenger.Core.Crypto;
+using LanMessenger.Core.Networking.Media;
+using LanMessenger.Core.Protocol;
 using LanMessenger.Core.Services;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace LanMessenger.Core.Persistence;
 
-public sealed class MessageEntry
+public sealed class MessageEntry : IJsonOnDeserialized
 {
     [JsonPropertyName("sender")]            public string Sender           { get; set; } = "";
     [JsonPropertyName("text")]              public string Text             { get; set; } = "";
     [JsonPropertyName("incoming")]          public bool   Incoming         { get; set; }
-    [JsonPropertyName("timestamp")]         public double Timestamp        { get; set; }
+    // One date that cannot be formatted breaks the conversation list, and one
+    // that cannot be serialized fails every save after it, so neither gets in.
+    [JsonPropertyName("timestamp")]
+    public double Timestamp
+    {
+        get => _timestamp;
+        set => _timestamp = WireTimestamp.Usable(value, 0);
+    }
+    private double _timestamp;
     [JsonPropertyName("message_id")]        public string? MessageId       { get; set; }
     [JsonPropertyName("status")]            public string Status           { get; set; } = "";
     [JsonPropertyName("read_receipt_sent")] public bool   ReadReceiptSent  { get; set; }
@@ -27,7 +37,32 @@ public sealed class MessageEntry
     // Timestamp keeps the ORIGINAL send time so an edit doesn't move the
     // message in the thread; EditedAt records when the edit happened.
     [JsonPropertyName("edited")]            public bool   Edited           { get; set; }
-    [JsonPropertyName("edited_at")]         public double? EditedAt        { get; set; }
+    [JsonPropertyName("edited_at")]
+    public double? EditedAt
+    {
+        get => _editedAt;
+        set => _editedAt = value is { } at && WireTimestamp.IsValid(at) ? at : null;
+    }
+    private double? _editedAt;
+
+    void IJsonOnDeserialized.OnDeserialized()
+    {
+        Text ??= "";
+        if (IsForgedRecord) Text = MessageBody.Plain(Text);
+    }
+
+    // A marked text this app cannot have written, so it came from a peer (or the
+    // keyboard) through a version that stored text as it arrived. Shown as the
+    // ordinary message it is. A forged attachment sent as a plain LAN message
+    // looks exactly like a real one; AttachmentPath is what limits that one.
+    // Private, so System.Text.Json does not write it into the file.
+    private bool IsForgedRecord =>
+        RemoteAuditRecord.IsAudit(Text)
+            // See RemoteAuditRecord.HistoryEntry: never incoming, never an id.
+            ? Incoming || MessageId is not null
+            // Attachments are never edited, relayed, or sent as a reply.
+            : Edited || (Incoming && (DeliveryPath is not null || ReplyToMessageId is not null
+                                      || ReplyToPreview is not null));
 
     // Identity comparison used by deletion/removal — prefer MessageId when both
     // entries have one, otherwise fall back to timestamp+sender+text+direction.
@@ -296,6 +331,8 @@ public sealed class HistoryStore
     public bool ApplyEdit(string messageId, string peer, string newText, double editedAt, bool requireIncoming)
     {
         if (!_history.TryGetValue(peer, out var list)) return false;
+        // Nor may an edit turn a message into one of those records.
+        newText = MessageBody.Plain(newText);
         var changed = false;
         foreach (var e in list.Where(e => e.MessageId == messageId))
         {

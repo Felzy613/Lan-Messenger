@@ -184,13 +184,20 @@ public sealed class RemoteAuditRecord
             : $"Screen sharing with {PeerName} ended.";
     }
 
+    /// A year, in seconds. Longer than any session; the Swift record has the same.
+    public const double LongestDuration = 31_536_000;
+
     /// Appended when a session ended, so the trail answers "for how long"
     /// without arithmetic on two timestamps.
     [JsonIgnore] public string? DurationSummary
     {
         get
         {
-            if (Duration is not { } d || d < 1) return null;
+            // Bounded because casting a number an int cannot hold gives nonsense,
+            // and the record is read back from disk, where an older version may
+            // have let a peer put it.
+            if (Duration is not (>= 1 and <= LongestDuration)) return null;
+            var d = Duration.Value;
             int seconds = (int)d, hours = seconds / 3600,
                 minutes = (seconds % 3600) / 60, rest = seconds % 60;
             if (hours > 0) return $"Lasted {hours}h {minutes}m.";

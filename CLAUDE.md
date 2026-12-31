@@ -438,6 +438,20 @@ Use the smallest sufficient set for the change:
   DHCP change (every send fails `EADDRNOTAVAIL`). macOS uses a dedicated
   `recvQueue`; Windows uses a separate async `Task`. See
   `DiscoveryServiceQueueTests`.
+- Do not read a macOS inbound connection on a `DispatchQueue`, the global one
+  included. The read blocks until the peer speaks, and the global pool stops at
+  about 64 blocked threads: seventy silent connections from one machine stopped
+  every send, because sends run there too. Each connection has its own `Thread`,
+  and `InboundConnectionGate` limits how many there are. Release its slot before
+  handing a `media_attach` socket on, or a quiet screen share is the first thing
+  it hangs up. Covered by `InboundConnectionTests`.
+- Do not pass anything a peer sent to `JSONSerialization.data(withJSONObject:)`
+  without `isValidJSONObject`. It answers an infinity or a NaN with an
+  Objective-C exception, which `try?` does not catch, and `-1e999` parses to one:
+  the validator re-encoded each packet to decode it, so one packet from anybody
+  on the LAN ended the Mac app. `PacketValidator.validate(data:)` decodes the
+  bytes that arrived. `Int(someDouble)` on peer or stored data is the same kind
+  of trap. Covered by `InboundPacketTests`.
 - Do not reintroduce a verbose/debug logging toggle. All levels always write;
   a diagnostic level that is off by default is off exactly when a user hits the
   bug you needed it for. Volume is bounded by rotation.
@@ -541,6 +555,16 @@ Use the smallest sufficient set for the change:
   A marked text that will not decode is still an audit record and still must not
   show its JSON (`RemoteAuditRecord.SummaryOf`). Covered by `RemoteAuditTests`
   on both platforms.
+- Do not store or show text from a peer, or from the keyboard, without
+  `MessageBody.received`/`plain`. Until 2026-12-30 it was stored as it came, so a
+  message reading `__FILE__:\\host\share\a.png` was an attachment (Windows signs
+  in to that host just by looking at the path) and one starting `__REMOTE__:` was
+  a "you stopped sharing your screen" record the peer had written. Check the new
+  text of an edit too, not only the text it replaces. Compare markers with
+  `StringComparison.Ordinal` or `MessageBody.HasMarker`: `StartsWith(string)`
+  follows culture rules and skips zero-width characters. On Windows take an
+  attachment's path from `AttachmentPath.Of`, never from the text, because forged
+  ones may already be saved. Covered by `InboundTextTests` on both platforms.
 - Do not leave `RemoteDesktopController.AppendAudit` unassigned. It is invoked
   with `?.`, so an unassigned sink fails silently: for all of v2.0.0 every
   Windows session raised its audit records into nothing, and no Windows thread

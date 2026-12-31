@@ -233,8 +233,26 @@ Rules:
 - Length is an unsigned 32-bit integer in network byte order.
 - Body is exactly `length` bytes of UTF-8 JSON.
 - Reject and close on length `<= 0` or `> 50 MiB`.
+- The length is only a claim. Grow the read buffer as bytes arrive; never
+  allocate `length` bytes up front.
 - One logical packet equals one frame.
 - No multiplexing or stream-level compression exists.
+
+Limits on inbound connections (receiver policy; nothing is announced):
+
+| Limit | Value |
+|---|---|
+| Open JSON connections | `128` in all, `64` from one address |
+| Idle connection | closed after `30 s` (macOS) or `60 s` (Windows) without data |
+| Time for one frame to arrive | `60 s` plus `1 s` per 64 KiB of its length |
+| Frames over `1 MiB` being read at once | `4` in all, `2` from one address |
+
+At a limit the new connection is accepted and the one that has gone longest
+without a complete frame is closed: the address's own at its limit, otherwise
+one from whichever address holds the most. A connection upgraded by
+`media_attach` is no longer counted and has none of these timeouts. A sender must
+therefore be ready to open a new connection for its next packet, as every
+released client is.
 
 ## Packet Fields
 
@@ -248,6 +266,10 @@ Most TCP packets include:
 | `port` | integer | Sender's TCP port |
 
 Discovery uses `public_key_b64` rather than `sender_public_key_b64`.
+
+All four are required in every TCP packet, and so is every field a packet type
+lists as required: present, of the stated type, and not `null`. See
+**Validation Rules** for the accepted ranges.
 
 ## Packet Types
 
@@ -283,6 +305,10 @@ Encrypted text message.
 
 AAD: raw UTF-8 bytes of `message_id`.  
 Plaintext: UTF-8 message text.
+
+Plaintext is what a person typed and nothing else. History marks the app's own
+records with a prefix in the same field, so a receiver must not store text that
+begins with one as it stands. See **Reserved Text Prefixes**.
 
 On successful decrypt, the receiver appends history and sends `sent_receipt`.
 When the user opens the conversation, the receiver sends `read_receipt` for
@@ -746,7 +772,12 @@ Rules:
   It is readable and deletable, never writable — there is no key to encrypt a
   reply to, and choosing one by address is the mistake the key exists to avoid.
 - Each peer list is capped to 200 entries.
-- File messages are represented as `text` values prefixed with `__FILE__:`.
+- File messages are represented as `text` values prefixed with `__FILE__:`, and
+  screen-sharing records with `__REMOTE__:`. See **Reserved Text Prefixes**.
+- `timestamp` and `edited_at` must be dates the validation rules accept. A stored
+  value that is not (older clients saved whatever a peer sent) reads as `0`, or
+  as absent for `edited_at`, so that one entry can neither stop the thread being
+  shown nor stop the file being saved.
 - Reply fields are optional and must decode cleanly if absent.
 - Status strings are UI lifecycle values: `Sending`, `Queued`, `Sent`,
   `Delivered`, `Read`, `Failed`, or empty for incoming/no-status.
@@ -759,6 +790,28 @@ Rules:
   message keeps its position in the thread. When `edited` is `true` the UI
   appends an "(edited)" marker; only the latest text is retained — history
   keeps no revision list.
+
+### Reserved Text Prefixes
+
+`__FILE__:`, `__REMOTE__:` and, in relay plaintext, `__CTRL__:` mark records the
+app wrote itself. They are compared by exact code units, never by culture or by
+grapheme.
+
+- Text from a peer that begins with one gets a single leading space before it is
+  stored or shown. This applies to `text`, `edit_message`, relayed messages,
+  relayed edits, `reply_to_preview` and `reply_to_sender`. The relay's own
+  `__CTRL__:` record is recognised first.
+- Text the user types or edits gets the same space before it is stored and sent,
+  so an older peer is protected too. The space is a plain U+0020 because released
+  Windows builds compare prefixes in a way that skips zero-width characters.
+- Received text is cut after 262,144 UTF-16 code units, with a line saying so,
+  and the reply preview and sender after 512.
+- On load, a stored record this app cannot have written is given the space as
+  well: `__REMOTE__:` on an entry that is incoming or has a `message_id`, and
+  `__FILE__:` on an entry that was edited, or is incoming and was relayed or sent
+  as a reply. A forged attachment saved from a plain LAN message cannot be told
+  from a real one, so Windows also ignores an incoming attachment's path unless
+  it is on a drive letter or inside the inbox folder.
 
 ### Conversation Identity
 
@@ -895,7 +948,14 @@ Drop packets that violate these rules:
 |---|---|
 | Missing `type` | Drop |
 | Unknown `type` | Drop |
+| A required field is missing, `null` or of the wrong type | Drop |
 | Sender public key equals own key | Drop |
+| Sender public key is not base64 of exactly 32 bytes | Drop |
+| Sender name longer than 1024 UTF-16 code units | Drop |
+| `port` outside `0`–`65535` | Drop |
+| `message_id`, `transfer_id` or `session_id` is not 32 lowercase hex characters | Drop |
+| `timestamp` below `0`, above `4102444800` (1 January 2100), or not finite | Drop |
+| `reply_to_message_id` is not 32 lowercase hex characters | Ignore the field |
 | Discovery source IP is one of own local IPs | Drop |
 | Base64 nonce does not decode to exactly 12 bytes | Drop |
 | TCP frame length is `<= 0` or `> 50 MiB` | Close connection/drop |
@@ -911,6 +971,18 @@ Drop packets that violate these rules:
 | Media frame with a reserved `flags` bit set | Ignore the bit; do not reject |
 | Key confirmation (`hello`) mismatch | Close connection; do not retry with the same keys |
 
+`inbound_packet_vector.json`, in both test directories, holds a packet for each
+of the rules on JSON packets with the answer both platforms must give.
+
+A relay record is not a packet and cannot be refused the same way, because it is
+the only copy of the message. One that does not decode or has no valid
+`message_id` is skipped, without holding back the others. One whose `timestamp`
+is out of range is kept and dated on arrival; the same applies to `at` in a
+control record.
+
+Validate the bytes that arrived. Do not parse, re-encode and decode again: JSON
+numbers such as `-1e999` parse to an infinity that cannot be written back.
+
 Filename sanitization:
 
 - macOS follows POSIX behavior: split on `/`, trim whitespace, remove null bytes,
@@ -918,7 +990,9 @@ Filename sanitization:
 - Windows follows Windows behavior: treat both `/` and `\` as separators, trim
   whitespace, remove null bytes, default to `file`.
 
-Do not write a sender-supplied path directly to disk.
+Do not write a sender-supplied path directly to disk. The temp file
+`{transfer_id}_{filename}.part` is refused if it would not lie directly inside
+the inbox folder.
 
 ## Operational Flows
 

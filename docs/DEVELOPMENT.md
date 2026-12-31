@@ -365,6 +365,7 @@ byte-for-byte equivalent:
 | `remote_handshake_vector.json` | The remote-desktop media handshake |
 | `media_frame_vector.json` | Media frame header, AAD and sealed payload |
 | `avatar_palette_vector.json` | The eight avatar colours, and the FNV-1a hash and palette slot each name maps to |
+| `inbound_packet_vector.json` | Raw TCP and UDP packets, good and hostile, and whether both validators accept each |
 | `windows_h264_sample.h264` | Real Microsoft H264 Encoder MFT output — 60 frames, 126 NAL units, 129,547 bytes |
 
 `windows_h264_sample.h264` **cannot be regenerated without the Windows machine**.

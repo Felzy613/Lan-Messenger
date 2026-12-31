@@ -123,8 +123,10 @@ state for the app.
 | Path | Purpose |
 |---|---|
 | `src/macos/LanMessenger/Core/Protocol/PacketTypes.swift` | Codable packet structs and `ValidatedPacket` enum for discovery, text, typing, receipts, and file transfer. |
-| `src/macos/LanMessenger/Core/Protocol/PacketValidator.swift` | Validates packet types, self-suppression, nonce size, file size, discovery packets, and filename sanitization. |
+| `src/macos/LanMessenger/Core/Protocol/PacketValidator.swift` | Validates packet types, required fields, sender key and name, ids, timestamps, self-suppression, nonce size, file size, discovery packets, and filename sanitization. |
 | `src/macos/LanMessenger/Core/Protocol/FrameCodec.swift` | Encodes/decodes TCP length-prefixed JSON frames and enforces frame size limits. |
+| `src/macos/LanMessenger/Core/Protocol/MessageBody.swift` | Keeps text from a peer or the keyboard from being read as one of the marked records history stores (`__FILE__:`, `__REMOTE__:`, `__CTRL__:`), and limits its length. |
+| `src/macos/LanMessenger/Core/Protocol/WireValues.swift` | Which timestamps and which message, transfer and session ids are usable. |
 
 ## macOS Crypto Layer
 
@@ -142,6 +144,7 @@ state for the app.
 | `src/macos/LanMessenger/Core/Networking/NetworkInterfaceMonitor.swift` | Enumerates eligible IPv4 interfaces, computes broadcast addresses, and publishes changes. |
 | `src/macos/LanMessenger/Core/Networking/DiscoveryService.swift` | UDP discovery sockets, per-interface multicast/broadcast/unicast beacons, replies, goodbye/probe, receive loop, and self-suppression. |
 | `src/macos/LanMessenger/Core/Networking/NetworkCoordinator.swift` | Owns network lifecycle, discovery, TCP listener, inbound frame validation, peer sessions, and callbacks. |
+| `src/macos/LanMessenger/Core/Networking/InboundConnectionGate.swift` | Limits on open inbound connections and large frames, and which connection is hung up at a limit. |
 | `src/macos/LanMessenger/Core/Networking/PeerSession.swift` | Persistent TCP peer connection with reconnect backoff and serial outgoing queue. |
 | `src/macos/LanMessenger/Core/Networking/PresenceEvaluator.swift` | Pure LAN presence state machine (Online/Probing/Offline) from `last_seen`; the testable core driving online/offline status. |
 
@@ -267,6 +270,9 @@ untestable; everything above it runs against in-memory doubles. See
 | `src/macos/LanMessengerTests/MessageStatusTests.swift` | Monotonic status behavior tests. |
 | `src/macos/LanMessengerTests/NetworkInterfaceMonitorTests.swift` | Adapter filtering, broadcast, lifecycle, and observer tests. |
 | `src/macos/LanMessengerTests/PacketValidatorTests.swift` | Packet validation and sanitization tests, including discovery/goodbye types. |
+| `src/macos/LanMessengerTests/InboundPacketTests.swift` | Hostile packets: the shared vector, numbers that raise Objective-C exceptions, the temp file staying in the inbox, and relay records that do not decode. Mirrors `InboundPacketTests.cs`. |
+| `src/macos/LanMessengerTests/InboundTextTests.swift` | Text that imitates an attachment or a screen-sharing record, on arrival, in edits and already saved, plus bad dates and durations in saved history. Mirrors `InboundTextTests.cs`. |
+| `src/macos/LanMessengerTests/InboundConnectionTests.swift` | The connection gate, frame reading, silent connections not starving sends, and the listener retry, over loopback sockets. |
 | `src/macos/LanMessengerTests/PresenceEvaluatorTests.swift` | LAN presence state-machine transitions (online/probing/offline). |
 | `src/macos/LanMessengerTests/RemoteSessionCryptoTests.swift` | Remote-desktop handshake: triple DH, transcript binding, role assignment, directional keys, counter nonces, key confirmation, and the shared handshake vector. Every test maps to a failure that is silent, catastrophic, or both. |
 | `src/macos/LanMessengerTests/MediaFrameTests.swift` | Media framing, mux and demux: header/AAD byte fidelity, sealed-payload length, fragmentation and drop policy, reassembly caps, sequence enforcement, and the shared frame vector. |
@@ -300,6 +306,7 @@ untestable; everything above it runs against in-memory doubles. See
 | `src/macos/LanMessengerTests/media_frame_vector.json` | Shared media-frame vector. Must stay byte-identical to the Windows copy. |
 | `src/macos/LanMessengerTests/avatar_palette_vector.json` | Shared avatar vector: the eight palette colours, and ten names with their FNV-1a hash and slot, computed from the FNV definition rather than from either implementation. Must stay byte-identical to the Windows copy. |
 | `src/macos/LanMessengerTests/peer_id_vector.json` | Shared conversation-id vector: contacts, key recognition, name resolution, a merge and a list re-file, from the rules in PROTOCOL.md → Conversation Identity. Must stay byte-identical to the Windows copy. |
+| `src/macos/LanMessengerTests/inbound_packet_vector.json` | Shared packet vector: raw TCP and UDP packets and whether PROTOCOL.md → Validation Rules accepts each. Must stay byte-identical to the Windows copy. |
 | `src/macos/LanMessengerTests/windows_h264_sample.h264` | 60 frames / 126 NAL units of real Microsoft H264 Encoder MFT output (129,547 bytes). **Cannot be regenerated without the Dell** — do not delete. |
 
 ## Windows Project Root
@@ -333,8 +340,10 @@ untestable; everything above it runs against in-memory doubles. See
 | Path | Purpose |
 |---|---|
 | `src/windows-native/LanMessenger/Core/Protocol/PacketTypes.cs` | System.Text.Json packet classes and validated packet union. |
-| `src/windows-native/LanMessenger/Core/Protocol/PacketValidator.cs` | TCP/UDP validation, nonce checks, file size checks, self suppression, and Windows filename sanitization. |
+| `src/windows-native/LanMessenger/Core/Protocol/PacketValidator.cs` | TCP/UDP validation, required fields, sender key and name, ids, timestamps, nonce checks, file size checks, self suppression, and Windows filename sanitization. |
 | `src/windows-native/LanMessenger/Core/Protocol/FrameCodec.cs` | Sync/async TCP frame encoder/decoder and max-size enforcement. |
+| `src/windows-native/LanMessenger/Core/Protocol/MessageBody.cs` | Mirror of `MessageBody.swift`. |
+| `src/windows-native/LanMessenger/Core/Protocol/WireValues.cs` | Mirror of `WireValues.swift`. |
 
 ## Windows Crypto Layer
 
@@ -352,6 +361,7 @@ untestable; everything above it runs against in-memory doubles. See
 | `src/windows-native/LanMessenger/Core/Networking/NetworkInterfaceMonitor.cs` | Enumerates eligible IPv4 adapters, computes broadcast addresses, and publishes changes. |
 | `src/windows-native/LanMessenger/Core/Networking/DiscoveryService.cs` | UDP discovery sockets, per-interface multicast/broadcast/unicast beacons, replies, goodbye/probe, receive loop, and Windows UDP reset handling. |
 | `src/windows-native/LanMessenger/Core/Networking/NetworkCoordinator.cs` | Network lifecycle, TCP listener, inbound validation, session management, and UI-dispatched callbacks. |
+| `src/windows-native/LanMessenger/Core/Networking/InboundConnectionGate.cs` | Mirror of `InboundConnectionGate.swift`. |
 | `src/windows-native/LanMessenger/Core/Networking/PeerSession.cs` | Persistent TCP peer connection with reconnect backoff and concurrent send/receive loops. |
 | `src/windows-native/LanMessenger/Core/Networking/PresenceEvaluator.cs` | Pure LAN presence state machine (Online/Probing/Offline) from `LastSeen`; mirror of the macOS evaluator. |
 
@@ -416,6 +426,7 @@ them honest. See [REMOTE_DESKTOP.md](REMOTE_DESKTOP.md).
 | `src/windows-native/LanMessenger/Core/Persistence/PeerId.cs` | Conversation ids and the pure address→key migration. Mirror of `PeerID.swift`. |
 | `src/windows-native/LanMessenger/Core/Persistence/MessageStatus.cs` | Central monotonic message-status ranking. |
 | `src/windows-native/LanMessenger/Core/Persistence/FileTransferStore.cs` | Incoming temp files, outgoing queues, active transfer state, and final filename dedupe. |
+| `src/windows-native/LanMessenger/Core/Persistence/AttachmentPath.cs` | Which file a stored attachment may name: never a network or device path for an incoming one, unless the inbox is there. |
 
 ## Windows Services
 
@@ -502,6 +513,9 @@ them honest. See [REMOTE_DESKTOP.md](REMOTE_DESKTOP.md).
 | `src/windows-native/LanMessenger.Tests/MessageStatusTests.cs` | Monotonic status behavior tests. |
 | `src/windows-native/LanMessenger.Tests/NetworkInterfaceMonitorTests.cs` | Adapter filtering and broadcast tests. |
 | `src/windows-native/LanMessenger.Tests/PacketValidatorTests.cs` | Packet validation and sanitization tests, including discovery/goodbye types. |
+| `src/windows-native/LanMessenger.Tests/InboundPacketTests.cs` | Mirror of the Swift hostile-packet suite, against the shared vector. |
+| `src/windows-native/LanMessenger.Tests/InboundTextTests.cs` | Mirror of the Swift suite, plus which paths an incoming attachment may name. |
+| `src/windows-native/LanMessenger.Tests/InboundConnectionTests.cs` | The connection gate and frame reading. |
 | `src/windows-native/LanMessenger.Tests/PresenceEvaluatorTests.cs` | LAN presence state-machine transitions (online/probing/offline). |
 | `src/windows-native/LanMessenger.Tests/RemoteSessionCryptoTests.cs` | Remote-desktop handshake, mirror of the macOS suite plus the shared vector. |
 | `src/windows-native/LanMessenger.Tests/MediaFrameTests.cs` | Media framing, mux and demux, plus the shared frame vector. |
@@ -525,6 +539,7 @@ them honest. See [REMOTE_DESKTOP.md](REMOTE_DESKTOP.md).
 | `src/windows-native/LanMessenger.Tests/media_frame_vector.json` | Shared media-frame vector. Must stay byte-identical to the macOS copy. |
 | `src/windows-native/LanMessenger.Tests/avatar_palette_vector.json` | Shared avatar vector. Must stay byte-identical to the macOS copy. |
 | `src/windows-native/LanMessenger.Tests/peer_id_vector.json` | Shared conversation-id vector. Must stay byte-identical to the macOS copy. |
+| `src/windows-native/LanMessenger.Tests/inbound_packet_vector.json` | Shared packet vector. Must stay byte-identical to the macOS copy. |
 | `src/windows-native/LanMessenger.Tests/windows_h264_sample.h264` | The same real-encoder artefact the macOS suite uses. |
 
 ## Spikes

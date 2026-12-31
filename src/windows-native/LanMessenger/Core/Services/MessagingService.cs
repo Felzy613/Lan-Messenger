@@ -113,6 +113,8 @@ public sealed class MessagingService
     public void SendText(string text, string peerIP, string peerPublicKeyB64,
                          string? peerRelayIdHash = null, MessageEntry? replyTo = null)
     {
+        // Typed text can start with a marker too, and history cannot tell.
+        text = MessageBody.Plain(text);
         var peer = peerPublicKeyB64;
         var messageId = Guid.NewGuid().ToString("N").ToLowerInvariant();
         var timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
@@ -204,9 +206,9 @@ public sealed class MessagingService
 
     public static string ReplyPreviewText(MessageEntry entry)
     {
-        if (entry.Text.StartsWith("__FILE__:"))
+        if (entry.Text.StartsWith(MessageBody.FileMarker, StringComparison.Ordinal))
         {
-            var path = entry.Text["__FILE__:".Length..];
+            var path = entry.Text[MessageBody.FileMarker.Length..];
             return "📎 " + Path.GetFileName(path);
         }
         // Unreachable today, since an audit row offers neither reply nor edit,
@@ -536,12 +538,14 @@ public sealed class MessagingService
         Dispatch(() => OnPeerAddressProven?.Invoke(peer, ip, pkt.Sender));
 
         // If the packet didn't carry a preview but we know the original, fill it in.
-        var preview = pkt.ReplyToPreview;
-        var replyToSender = pkt.ReplyToSender;
-        if (!string.IsNullOrEmpty(pkt.ReplyToMessageId) && preview is null)
+        var preview = MessageBody.ReceivedPreview(pkt.ReplyToPreview);
+        var replyToSender = MessageBody.ReceivedPreview(pkt.ReplyToSender);
+        // Saved with the message, so nothing but an id. The message itself is kept.
+        var replyToId = WireId.IsValid(pkt.ReplyToMessageId) ? pkt.ReplyToMessageId : null;
+        if (replyToId is not null && preview is null)
         {
             var orig = HistoryStore.Shared.Entries(peer)
-                .FirstOrDefault(e => e.MessageId == pkt.ReplyToMessageId);
+                .FirstOrDefault(e => e.MessageId == replyToId);
             if (orig is not null)
             {
                 preview = ReplyPreviewText(orig);
@@ -549,13 +553,13 @@ public sealed class MessagingService
             }
         }
 
-        var text  = Encoding.UTF8.GetString(plaintext);
+        var text  = MessageBody.Received(Encoding.UTF8.GetString(plaintext));
         var entry = new MessageEntry
         {
             Sender = pkt.Sender, Text = text, Incoming = true,
             Timestamp = pkt.Timestamp, MessageId = pkt.MessageId,
             Status = "", ReadReceiptSent = false,
-            ReplyToMessageId = pkt.ReplyToMessageId,
+            ReplyToMessageId = replyToId,
             ReplyToPreview   = preview,
             ReplyToSender    = replyToSender,
         };
@@ -625,7 +629,7 @@ public sealed class MessagingService
             return;
         }
 
-        var newText = Encoding.UTF8.GetString(plaintext);
+        var newText = MessageBody.Received(Encoding.UTF8.GetString(plaintext));
         // Decrypted, so the key is proven: only this device's own conversation
         // is searched, and within it only its incoming messages.
         var peer = pkt.SenderPublicKeyB64;
@@ -650,15 +654,16 @@ public sealed class MessagingService
         var who = peer[..Math.Min(8, peer.Length)];
         if (envelope.Op == RelayControlOp.Edit)
         {
-            var newText = envelope.Text ?? "";
-            if (!HistoryStore.Shared.ApplyEdit(envelope.Target, peer, newText, envelope.At, requireIncoming: true))
+            var newText  = MessageBody.Received(envelope.Text ?? "");
+            var editedAt = WireTimestamp.Usable(envelope.At, UnixNow());
+            if (!HistoryStore.Shared.ApplyEdit(envelope.Target, peer, newText, editedAt, requireIncoming: true))
             {
                 LanLogger.Info("Relay", $"ignored relayed edit target={envelope.Target} peer={who} — no editable incoming message");
                 return;
             }
             HistoryStore.Shared.Save();
             LanLogger.Info("Relay", $"applied relayed edit target={envelope.Target} peer={who}");
-            Dispatch(() => OnMessageEdited?.Invoke(peer, envelope.Target, newText, envelope.At));
+            Dispatch(() => OnMessageEdited?.Invoke(peer, envelope.Target, newText, editedAt));
         }
         else
         {
@@ -686,6 +691,8 @@ public sealed class MessagingService
     }
 
     // MARK: - Helpers
+
+    private static double UnixNow() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
 
     // Single funnel for every status mutation. Always rank-aware so the
     // races described in MessageStatus.cs can't downgrade a message.
@@ -856,9 +863,11 @@ public sealed class MessagingService
         var entry = new MessageEntry
         {
             Sender          = msg.SenderUsername,
-            Text            = text,
+            Text            = MessageBody.Received(text),
             Incoming        = true,
-            Timestamp       = msg.Timestamp,
+            // A record cannot be refused the way a packet is: the sender has
+            // gone, and this is the only copy. Keep the message, date it now.
+            Timestamp       = WireTimestamp.Usable(msg.Timestamp, UnixNow()),
             MessageId       = msg.MessageId,
             Status          = "",
             ReadReceiptSent = false,

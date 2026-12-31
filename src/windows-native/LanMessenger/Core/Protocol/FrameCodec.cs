@@ -44,8 +44,10 @@ public static class FrameCodec
         return body; // null means connection closed mid-frame (treated as error by caller)
     }
 
-    // Async version for use with NetworkStream.
-    public static async Task<byte[]?> ReadFrameAsync(Stream stream, CancellationToken ct = default)
+    // Async version for use with NetworkStream. acceptLength sees the length a
+    // frame announces before any of its body is read, and can refuse it.
+    public static async Task<byte[]?> ReadFrameAsync(Stream stream, CancellationToken ct = default,
+                                                     Func<int, bool>? acceptLength = null)
     {
         byte[]? header = await ReadExactAsync(stream, 4, ct).ConfigureAwait(false);
         if (header is null) return null;
@@ -53,6 +55,8 @@ public static class FrameCodec
         int length = (int)BinaryPrimitives.ReadUInt32BigEndian(header);
         if (length <= 0 || length > MaxFrameSize)
             throw new InvalidDataException($"Invalid frame size: {length}");
+        if (acceptLength is not null && !acceptLength(length))
+            throw new InvalidDataException($"No room for a frame of {length} bytes");
 
         return await ReadExactAsync(stream, length, ct).ConfigureAwait(false);
     }
@@ -72,14 +76,25 @@ public static class FrameCodec
         return frame;
     }
 
+    // The buffer grows as the bytes arrive. The length is only what the sender
+    // says, and allocating all of it first let four bytes from anybody cost
+    // 50 MiB. The first step holds a whole file chunk, the commonest frame.
+    private const int FirstRead = 128 * 1024;
+
+    private static void MakeRoom(ref byte[] buf, int filled, int count)
+    {
+        if (filled == buf.Length) Array.Resize(ref buf, (int)Math.Min(count, buf.Length * 2L));
+    }
+
     // Returns null on clean EOF at the start; throws on mid-read disconnect.
     private static byte[]? ReadExact(Stream stream, int count)
     {
-        byte[] buf = new byte[count];
+        byte[] buf = new byte[Math.Min(count, FirstRead)];
         int total = 0;
         while (total < count)
         {
-            int n = stream.Read(buf, total, count - total);
+            MakeRoom(ref buf, total, count);
+            int n = stream.Read(buf, total, buf.Length - total);
             if (n == 0)
             {
                 if (total == 0) return null; // clean EOF
@@ -92,11 +107,12 @@ public static class FrameCodec
 
     private static async Task<byte[]?> ReadExactAsync(Stream stream, int count, CancellationToken ct)
     {
-        byte[] buf = new byte[count];
+        byte[] buf = new byte[Math.Min(count, FirstRead)];
         int total = 0;
         while (total < count)
         {
-            int n = await stream.ReadAsync(buf.AsMemory(total, count - total), ct).ConfigureAwait(false);
+            MakeRoom(ref buf, total, count);
+            int n = await stream.ReadAsync(buf.AsMemory(total), ct).ConfigureAwait(false);
             if (n == 0)
             {
                 if (total == 0) return null;

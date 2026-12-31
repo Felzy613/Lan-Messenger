@@ -4,7 +4,7 @@ import XCTest
 final class PacketValidatorTests: XCTestCase {
 
     let ownKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="   // 32 zero bytes b64
-    let peerKey = "AQIDBA=="                                        // different key
+    let peerKey = "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ="   // different key
 
     // MARK: - Type validation
 
@@ -208,7 +208,7 @@ final class PacketValidatorTests: XCTestCase {
             "type": type,
             "session_id": sessionId,
             "sender": "Alice",
-            "sender_public_key_b64": "cGVlci1rZXk=",
+            "sender_public_key_b64": peerKey,
             "port": 54232,
         ]
         if let nonce { json["nonce"] = nonce; json["ciphertext"] = "Y2lwaGVy" }

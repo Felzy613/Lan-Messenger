@@ -168,7 +168,7 @@ final class MessageEditTests: XCTestCase {
     // MARK: - Packet validation
 
     private let ownKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-    private let peerKey = "AQIDBA=="
+    private let peerKey = "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ="
 
     private func editPacket(messageId: String = "a3f1b2c4d5e6f7a8b9c0d1e2f3a4b5c6",
                             nonceBytes: Int = 12) -> [String: Any] {
@@ -206,8 +206,8 @@ final class MessageEditTests: XCTestCase {
     func testEditPacketRejectsEmptyMessageId() {
         let result = PacketValidator.validate(json: editPacket(messageId: ""), senderIP: "1.2.3.4",
                                               ownPublicKeyB64: ownKey)
-        guard case .failure(.missingRequiredField) = result else {
-            XCTFail("expected .missingRequiredField, got \(result)"); return
+        guard case .failure(.invalidIdentifier) = result else {
+            XCTFail("expected .invalidIdentifier, got \(result)"); return
         }
     }
 

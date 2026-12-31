@@ -46,6 +46,10 @@ final class FileTransferStore {
     ) -> IncomingTransfer? {
         let safe = PacketValidator.sanitizeFilename(filename)
         let tempName = "\(transferId)_\(safe).part"
+        // Both halves came from the peer. One path component, or nothing: a
+        // separator in either would create or empty a file outside the inbox.
+        // Bytes, because a "/" with a combining accent is a different Character.
+        guard !tempName.utf8.contains(UInt8(ascii: "/")) else { return nil }
         let tempURL = inboxDir.appendingPathComponent(tempName)
 
         try? FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)

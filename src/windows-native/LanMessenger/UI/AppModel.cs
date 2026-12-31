@@ -981,9 +981,9 @@ public sealed partial class AppModel : ObservableObject
         if (entries.Count == 0) return "";
         var last = entries[^1];
         if (last.Deleted) return "This message was deleted";
-        if (last.Text.StartsWith("__FILE__:"))
+        if (last.Text.StartsWith(MessageBody.FileMarker, StringComparison.Ordinal))
         {
-            var path = last.Text["__FILE__:".Length..];
+            var path = last.Text[MessageBody.FileMarker.Length..];
             return "📎 " + Path.GetFileName(path);
         }
         // An audit record is not a message. Without this the sidebar shows the
@@ -1146,6 +1146,7 @@ public sealed partial class AppModel : ObservableObject
 
         var trimmed = newText.Trim();
         if (string.IsNullOrEmpty(trimmed)) return false;
+        trimmed = MessageBody.Plain(trimmed);
         // A no-op edit still costs a packet and adds an "(edited)" marker the
         // user didn't ask for.
         if (trimmed == entry.Text) return true;

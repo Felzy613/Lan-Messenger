@@ -28,6 +28,7 @@ public sealed class NetworkCoordinator : IDisposable
     public readonly NetworkInterfaceMonitor Network  = new();
     public readonly DiscoveryService        Discovery;
     private readonly Dictionary<string, PeerSession> _sessions = [];
+    private readonly InboundConnectionGate _inbound = new();
     private TcpListener? _listener;
     private CancellationTokenSource _cts = new();
     private bool _running;
@@ -75,9 +76,9 @@ public sealed class NetworkCoordinator : IDisposable
         };
         Discovery.ExtraTargets = () => UnicastHints?.Invoke() ?? [];
         Discovery.PeerDiscovered += (pkt, ip) =>
-            _dispatcherQueue?.TryEnqueue(() => PeerDiscovered?.Invoke(pkt, ip));
+            Post("discovery", () => PeerDiscovered?.Invoke(pkt, ip));
         Discovery.PeerDeparted += (key, ip) =>
-            _dispatcherQueue?.TryEnqueue(() => PeerDeparted?.Invoke(key, ip));
+            Post("goodbye", () => PeerDeparted?.Invoke(key, ip));
         Discovery.Start();
 
         StartTcpListener();
@@ -107,6 +108,16 @@ public sealed class NetworkCoordinator : IDisposable
     }
 
     public void Dispose() => Stop();
+
+    // Runs a handler for something a peer sent on the UI thread. Those handlers
+    // act on input from anybody on the LAN, and one exception too many there
+    // reaches App.UnhandledException, which puts up a dialog for every packet.
+    private void Post(string what, Action handler) =>
+        _dispatcherQueue?.TryEnqueue(() =>
+        {
+            try { handler(); }
+            catch (Exception ex) { LanLogger.Error("Net", $"{what} handler failed", ex); }
+        });
 
     // Send a pre-encoded frame to a peer. Uses persistent session if available,
     // else fire-and-forget TCP.
@@ -192,7 +203,7 @@ public sealed class NetworkCoordinator : IDisposable
             if (_sessions.ContainsKey(ip)) return;
             var session = new PeerSession(ip, port) { OwnPublicKeyB64 = OwnPublicKeyB64 };
             session.OnPacket += pkt =>
-                _dispatcherQueue?.TryEnqueue(() => PacketReceived?.Invoke(pkt));
+                Post("packet", () => PacketReceived?.Invoke(pkt));
             session.OnDisconnect += s => { lock (_sessions) _sessions.Remove(s.PeerIP); };
             _sessions[ip] = session;
             session.Start();
@@ -205,7 +216,7 @@ public sealed class NetworkCoordinator : IDisposable
     {
         _listener = new TcpListener(IPAddress.Any, TcpPort);
         _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-        _listener.Start(backlog: 16); // throws SocketException if port is already bound
+        _listener.Start(backlog: 128); // throws SocketException if port is already bound
         Task.Run(() => AcceptLoop(_cts.Token));
         LanLogger.Info("Net", $"TCP listener bound on 0.0.0.0:{TcpPort}");
     }
@@ -213,18 +224,32 @@ public sealed class NetworkCoordinator : IDisposable
     private async Task AcceptLoop(CancellationToken ct)
     {
         var consecutiveFailures = 0;
+        var aborted = 0;
         while (!ct.IsCancellationRequested && _running)
         {
             try
             {
                 var client = await _listener!.AcceptTcpClientAsync(ct).ConfigureAwait(false);
                 consecutiveFailures = 0;
-                var fromIP = ((IPEndPoint)client.Client.RemoteEndPoint!).Address.ToString();
+                aborted = 0;
+                string fromIP;
+                try { fromIP = ((IPEndPoint)client.Client.RemoteEndPoint!).Address.ToString(); }
+                catch { client.Dispose(); continue; }   // already gone
                 _ = Task.Run(() => HandleInbound(client, fromIP, ct));
             }
             catch (OperationCanceledException) { break; }
+            // The caller hung up before we got to it. Nothing is wrong with the
+            // listener, and backing off would let anybody stall it by connecting
+            // and resetting in a loop. A dead listener can answer the same thing
+            // for ever, though.
+            catch (SocketException ex) when (aborted < 100 &&
+                ex.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionAborted)
+            {
+                aborted++;
+            }
             catch (Exception ex)
             {
+                aborted = 0;
                 LanLogger.Info("Net", $"accept failed: {ex.GetType().Name} {ex.Message}");
                 // A dead listener (driver reset, socket error) would otherwise
                 // spin this loop at 100% CPU and silently stop all inbound
@@ -240,7 +265,7 @@ public sealed class NetworkCoordinator : IDisposable
                         try { _listener?.Stop(); } catch { }
                         _listener = new TcpListener(IPAddress.Any, TcpPort);
                         _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-                        _listener.Start(backlog: 16);
+                        _listener.Start(backlog: 128);
                         consecutiveFailures = 0;
                         LanLogger.Info("Net", $"TCP listener rebuilt on 0.0.0.0:{TcpPort}");
                     }
@@ -260,6 +285,14 @@ public sealed class NetworkCoordinator : IDisposable
         // then owns it for the rest of its life. Disposing it here as well would
         // pull the socket out from under a live session.
         bool detached = false;
+        // Dispose, not Shutdown: it ends the pending read, and the finally below
+        // may dispose again without harm.
+        if (_inbound.Admit(fromIP, client.Dispose) is not { } slot)
+        {
+            client.Dispose();
+            return;
+        }
+        bool released = false;
         try
         {
             try
@@ -270,6 +303,7 @@ public sealed class NetworkCoordinator : IDisposable
                 // reads used here, which previously left crashed-peer sockets
                 // alive indefinitely.)
                 var stream = client.GetStream();
+                var reportedInvalid = false;
                 while (!ct.IsCancellationRequested)
                 {
                     using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -277,19 +311,33 @@ public sealed class NetworkCoordinator : IDisposable
                     byte[]? frameData;
                     try
                     {
-                        frameData = await FrameCodec.ReadFrameAsync(stream, idleCts.Token).ConfigureAwait(false);
+                        frameData = await FrameCodec.ReadFrameAsync(stream, idleCts.Token, length =>
+                        {
+                            if (length > InboundConnectionGate.LargeFrame && !_inbound.BeginLargeFrame(slot))
+                                return false;
+                            // The minute covers the wait; a big frame on a slow
+                            // link needs longer than that to arrive.
+                            idleCts.CancelAfter(InboundConnectionGate.TimeAllowed(length));
+                            return true;
+                        }).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                     {
                         LanLogger.Info("Net", $"inbound from {fromIP} idle-timed out");
                         break;
                     }
+                    finally { _inbound.EndLargeFrame(slot); }
                     if (frameData is null) break;
+                    _inbound.FrameArrived(slot);
 
                     var pkt = PacketValidator.Validate(frameData, fromIP, OwnPublicKeyB64);
                     if (pkt is null)
                     {
-                        LanLogger.Warn("Net", $"dropped invalid frame from {fromIP} bytes={frameData.Length}");
+                        // Once per connection: nothing else limits how many of
+                        // these a peer can make us write.
+                        if (!reportedInvalid)
+                            LanLogger.Warn("Net", $"dropped invalid frame from {fromIP} bytes={frameData.Length}");
+                        reportedInvalid = true;
                         continue;
                     }
 
@@ -300,6 +348,11 @@ public sealed class NetworkCoordinator : IDisposable
                     // prefix.
                     if (pkt is ValidatedMediaAttach attach)
                     {
+                        // Out of the gate first. A media channel is quiet for as
+                        // long as the shared screen is still, and must never be
+                        // the one hung up.
+                        released = true;
+                        if (!_inbound.Release(slot)) return;
                         if (Services.RemoteDesktopService.Shared.AttachInbound(
                                 attach.Packet, client, fromIP)
                             == Services.RemoteDesktopService.AttachOutcome.Detached)
@@ -311,13 +364,19 @@ public sealed class NetworkCoordinator : IDisposable
                         return;
                     }
 
-                    _dispatcherQueue?.TryEnqueue(() => PacketReceived?.Invoke(pkt));
+                    Post(pkt.GetType().Name, () => PacketReceived?.Invoke(pkt));
                 }
             }
-            catch (Exception ex) { LanLogger.Warn("Net", $"inbound from {fromIP} ended: {ex.GetType().Name} {ex.Message}"); }
+            catch (Exception ex)
+            {
+                // The gate logs the ones it hangs up, a few lines a minute at most.
+                if (!slot.Evicted)
+                    LanLogger.Warn("Net", $"inbound from {fromIP} ended: {ex.GetType().Name} {ex.Message}");
+            }
         }
         finally
         {
+            if (!released) _inbound.Release(slot);
             if (!detached) client.Dispose();
         }
     }

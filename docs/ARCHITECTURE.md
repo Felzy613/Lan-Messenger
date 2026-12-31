@@ -252,6 +252,23 @@ was recorded at, that peer is marked offline. See
 - exposes packet/discovery callbacks to `AppModel`;
 - optionally manages persistent `PeerSession` instances.
 
+Anybody on the LAN can open connections to it, so `InboundConnectionGate` limits
+how many are open, how many large frames are being read, and how long one frame
+may take (values in [PROTOCOL.md](../PROTOCOL.md#framing)). At a limit the
+quietest connection is hung up instead of the new one being refused: a peer
+coming back online opens one connection per queued message and receipt, and a
+refusal would lose messages its sender believes it sent. A `media_attach`
+connection leaves the gate before it is handed on, since a still screen sends
+nothing for minutes.
+
+macOS reads each inbound connection on its own `Thread`. The reads block, and on
+the global queue about 64 silent connections used up every thread it has, after
+which nothing could be sent either. Windows reads asynchronously.
+
+If macOS cannot bind TCP 54232, or the listener dies, the accept loop keeps
+retrying (0.5 s, doubling to 15 s) and logs it. Windows rebuilds a dead listener
+the same way, but a first bind that fails ends the start with an error dialog.
+
 Most current message/file sends use one-shot TCP connections for protocol
 simplicity. `PeerSession` remains available for persistent queued frame sending.
 
@@ -267,6 +284,9 @@ also fire one-shot TCP frames.
 
 - `PacketTypes` contains Codable/JsonSerializer packet definitions.
 - `PacketValidator` converts untrusted JSON into validated packet objects.
+- `WireValues` says which timestamps and ids are usable.
+- `MessageBody` keeps text a person wrote apart from the marked records history
+  stores in the same field. All text from a peer goes through it.
 - `FrameCodec` handles TCP frame encode/decode.
 
 Protocol invariants are documented in [../PROTOCOL.md](../PROTOCOL.md).
@@ -1215,6 +1235,7 @@ CI diagnostics:
 | Symptom | Likely Area | First Checks |
 |---|---|---|
 | Peers do not appear | UDP discovery/interface selection/firewall | `client.log`, adapter list, UDP 54231 allowed |
+| Mac shows as online but receives nothing | TCP 54232 held by another process | `client.log`: `listener bind() failed`, then `bound … after N more attempt(s)` once it is free |
 | Message stays at one check | decrypt failure, receipt send failure, TCP close race | sender/receiver `client.log`, `sent_receipt`, key mismatch |
 | File transfer freezes UI | progress spam or main-thread file I/O | progress throttling, chunk queues |
 | Received file missing | inbox permission, temp rename failure | `FileTransferStore`, inbox path, disk space |

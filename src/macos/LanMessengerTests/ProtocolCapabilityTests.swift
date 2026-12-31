@@ -21,7 +21,7 @@ final class ProtocolCapabilityTests: XCTestCase {
 
     private let legacyBeacon = """
     {"type":"discovery","username":"Dave","port":54232,
-     "public_key_b64":"AAAA","ips":["10.0.0.5"]}
+     "public_key_b64":"BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=","ips":["10.0.0.5"]}
     """
 
     // MARK: - Compatibility

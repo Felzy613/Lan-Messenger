@@ -1072,7 +1072,7 @@ final class AppModel: ObservableObject {
         // the one thing it exists to prevent.
         guard !RemoteAuditEntry.isAudit(entry.text) else { return false }
 
-        let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = MessageBody.plain(newText.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !trimmed.isEmpty else { return false }
         // A no-op edit still costs a packet and adds an "(edited)" marker the
         // user didn't ask for.

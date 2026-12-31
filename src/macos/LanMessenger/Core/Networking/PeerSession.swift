@@ -106,9 +106,8 @@ final class PeerSession {
     private func receiveLoop(input: InputStream) {
         while !stopped, input.streamStatus == .open {
             do {
-                guard let frameData = try readFrame(from: input) else { break }
-                guard let json = try? JSONSerialization.jsonObject(with: frameData) as? [String: Any] else { continue }
-                let result = PacketValidator.validate(json: json, senderIP: peerIP, ownPublicKeyB64: ownPublicKeyB64)
+                guard let frameData = try FrameCodec.readFrame(from: input) else { break }
+                let result = PacketValidator.validate(data: frameData, senderIP: peerIP, ownPublicKeyB64: ownPublicKeyB64)
                 switch result {
                 case .success(let pkt):
                     DispatchQueue.main.async { [weak self] in self?.onPacket?(pkt) }
@@ -154,32 +153,5 @@ final class PeerSession {
         inputStream?.close(); inputStream = nil
         outputStream?.close(); outputStream = nil
         connected = false
-    }
-
-    // MARK: - Frame reader
-
-    private func readFrame(from stream: InputStream) throws -> Data? {
-        var header = [UInt8](repeating: 0, count: 4)
-        guard tryReadExact(stream: stream, buffer: &header, count: 4) else { return nil }
-        let length = Int(UInt32(bigEndian: header.withUnsafeBytes { $0.load(as: UInt32.self) }))
-        guard length > 0, length <= FrameCodec.maxFrameSize else {
-            throw FrameCodecError.frameTooLarge(length)
-        }
-        var body = [UInt8](repeating: 0, count: length)
-        guard tryReadExact(stream: stream, buffer: &body, count: length) else { return nil }
-        return Data(body)
-    }
-
-    private func tryReadExact(stream: InputStream, buffer: inout [UInt8], count: Int) -> Bool {
-        var total = 0
-        while total < count {
-            let n = buffer.withUnsafeMutableBytes { ptr in
-                stream.read(ptr.baseAddress!.advanced(by: total).assumingMemoryBound(to: UInt8.self),
-                            maxLength: count - total)
-            }
-            if n <= 0 { return false }
-            total += n
-        }
-        return true
     }
 }

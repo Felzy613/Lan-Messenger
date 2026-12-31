@@ -124,10 +124,15 @@ struct RemoteAuditEntry: Codable, Equatable {
         }
     }
 
+    /// A year, in seconds. Longer than any session; the C# record has the same.
+    static let longestDuration: Double = 31_536_000
+
     /// Appended to the summary when a session ended, so the trail answers "for
     /// how long" without arithmetic on two timestamps.
     var durationSummary: String? {
-        guard let duration, duration >= 1 else { return nil }
+        // Bounded because `Int` traps on a number it cannot hold, and the record
+        // is read back from disk, where an older version may have let a peer put it.
+        guard let duration, duration >= 1, duration <= Self.longestDuration else { return nil }
         let seconds = Int(duration)
         let (hours, minutes, remainder) = (seconds / 3600, (seconds % 3600) / 60, seconds % 60)
         if hours > 0 { return "Lasted \(hours)h \(minutes)m." }

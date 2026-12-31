@@ -648,6 +648,11 @@ public sealed class DiscoveryService : IDisposable
                     continue;
                 }
 
+                // Longer than any packet we read. Winsock reports it as an error
+                // where macOS just truncates, but the socket is fine, and one
+                // stray datagram must not cost a rebuild of all of them.
+                if (ex.SocketErrorCode == SocketError.MessageSize) continue;
+
                 // A genuine fault: network down or a reset can leave the socket
                 // permanently broken. Force a rebuild so the loop doesn't spin
                 // forever on a dead socket; the 10 s cooldown prevents hammering.
