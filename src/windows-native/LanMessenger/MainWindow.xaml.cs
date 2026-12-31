@@ -105,6 +105,17 @@ public sealed partial class MainWindow : Window
                 UpdateTrayIcon(Model.TotalUnreadCount);
             }
         };
+        // The offer is made while the model is being built, before the handler
+        // above was listening. A dialog needs the content loaded.
+        if (Model.ShowMigrationPrompt && Content is FrameworkElement content)
+        {
+            void Ask(object sender, RoutedEventArgs e)
+            {
+                content.Loaded -= Ask;
+                ShowMigrationDialog();
+            }
+            content.Loaded += Ask;
+        }
 
         // Intercept window close so we hide-to-tray instead of exiting (unless the
         // user has explicitly asked to quit). Hooking AppWindow.Closing is the
@@ -282,8 +293,9 @@ public sealed partial class MainWindow : Window
         var result = await dialog.ShowAsync();
         if (result == Microsoft.UI.Xaml.Controls.ContentDialogResult.Primary)
             Model.AcceptMigrationWithExistingKey();
-        else
+        else if (result == Microsoft.UI.Xaml.Controls.ContentDialogResult.Secondary)
             Model.AcceptMigrationWithFreshKey();
+        // Closed with Escape: no answer, so it is asked again at the next launch.
     }
 
     private void ContactsBtn_Click(object sender, RoutedEventArgs e) => ShowContactsPage();

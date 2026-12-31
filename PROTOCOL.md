@@ -646,6 +646,11 @@ Each client owns a persistent X25519 keypair.
 - Windows stores the raw private key encrypted with DPAPI at
   `%APPDATA%\LanMessenger\private.key.dpapi`.
 
+A new keypair is created only when the store says that none exists. A key that
+is there but cannot be read (locked, denied, damaged) is left untouched and the
+app does not start without it: a stand-in key is a different person to every
+contact, and cannot decrypt the history.
+
 Public keys are sent as standard RFC 4648 base64 of the raw 32-byte X25519
 public key.
 
@@ -700,6 +705,10 @@ History is stored as encrypted JSON at:
 
 - macOS: `~/Library/Application Support/LanMessenger/history.enc`
 - Windows: `%APPDATA%\LanMessenger\history.enc`
+
+How this file and the config are loaded, backed up and replaced is under
+**Local File Safety**. An entry that does not decode is left out on its own; the
+rest of the history loads.
 
 Outer encrypted file:
 
@@ -817,6 +826,26 @@ exactly as it was. The migration is idempotent and changes no field inside an
 entry, so the file shape is unchanged. Both platforms must produce identical
 ids; `peer_id_vector.json` (in both test directories) pins the rules.
 
+## Local File Safety
+
+The same rules hold for `config.json` and `history.enc` on both platforms
+(`SafeFile.swift` / `SafeFile.cs`). The file formats are unchanged, and older
+versions ignore the extra files.
+
+- **Missing is not unreadable.** Only a file that is not there, with no backup
+  beside it, means a first run.
+- A file that is there but cannot be opened is tried again for about 1.5 seconds.
+  If it still cannot be opened, the app does not start and changes nothing.
+  Nothing is ever saved over data that was not loaded.
+- A file that opens but does not decode is copied to
+  `<name>.unreadable-yyyyMMdd-HHmmss`, and `<name>.bak` is loaded instead. Five
+  such copies are kept per file, always including the oldest and the newest.
+- Every save writes `<name>.tmp`, flushes it to disk and renames it over the
+  file, then does the same for `<name>.bak`. A failed write leaves the previous
+  file in place and is logged.
+- Damage inside a readable file costs only the damaged field, contact, queued
+  item or history entry. The original is kept as above.
+
 ## Config Format
 
 Config is plain JSON, but private keys are not stored there.
@@ -852,6 +881,7 @@ Fields used by one or both platforms:
 | `launch_at_login` | boolean | macOS only |
 | `start_in_tray` | boolean | Windows only |
 | `close_to_tray` | boolean | Windows only |
+| `python_import_pending` | boolean | Optional, written only when true: the offer to import the Python app's identity has not been answered yet |
 
 Contacts:
 
@@ -1583,8 +1613,12 @@ somebody's history.
   intact.
 - Combined GitHub releases may expose only public installers. In-app updaters
   also inspect per-platform releases for ZIP/EXE assets and SHA256 sidecars.
-- Legacy Python config migration may import non-key config fields and optionally
-  import a raw base64 private key into the platform secure store.
+  The checksum is required: an updater does not install a download it has no
+  matching SHA256 for, so every per-platform release must publish the sidecar.
+- Legacy Python config migration is offered only when no native config exists at
+  launch. It imports the non-key config fields, then asks whether to import the
+  raw base64 private key into the platform secure store. The Python history is
+  encrypted under that key, so it is imported with it or not at all.
 - Remote desktop is negotiated through the optional `caps` discovery field. A
   client without `remote-desktop-v1` in its `caps` must be treated as unable to
   participate, and the feature disabled for that peer in the interface rather

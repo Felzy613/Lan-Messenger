@@ -103,7 +103,7 @@ public static class LanLogger
     // threads after the test that started them returns. See TestIsolation.
     private static readonly string _defaultLogDir = TestIsolation.IsActive
         ? TestIsolation.ScratchPath("logs")
-        : Path.Combine(ConfigStore.Shared.AppDataDirectory, "Logs");
+        : Path.Combine(AppDataFolder.Location, "Logs");
 
     // Per-channel header-written flags (access under _lock).
     private static readonly Dictionary<LogChannel, bool> _headerWritten =

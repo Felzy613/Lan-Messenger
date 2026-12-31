@@ -1,5 +1,7 @@
 using LanMessenger.Core.Crypto;
 using LanMessenger.Core.Services;
+using NSec.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -50,7 +52,15 @@ public sealed class MessageEntry
 // is re-filed once, at load. Max 200 entries per peer.
 public sealed class HistoryStore
 {
-    public static HistoryStore Shared { get; } = new();
+    // The path is explicit rather than inherited from ConfigStore's own guard:
+    // this file is the one that must never be the real one. See TestIsolation.
+    public static HistoryStore Shared { get; } = new(
+        new SafeFile(TestIsolation.IsActive
+            ? TestIsolation.ScratchPath("history.enc")
+            : ConfigStore.Shared.HistoryFilePath),
+        KeyManager.Shared,
+        () => ConfigStore.Shared.Config.Contacts
+            .Select(c => new PeerId.Contact(c.PublicKeyB64, c.LastIP)).ToList());
 
     public const int MaxEntriesPerPeer = 200;
 
@@ -60,51 +70,137 @@ public sealed class HistoryStore
     // Snapshot of loaded history (shallow copy — do not mutate keys).
     public IReadOnlyDictionary<string, List<MessageEntry>> History => _history;
 
-    private readonly string _path;
+    private readonly SafeFile _file;
+    private readonly KeyManager _keys;
+    private readonly Func<List<PeerId.Contact>> _contacts;
 
-    private HistoryStore()
+    /// <summary>
+    /// Why the history could not be opened, or null. While it is set nothing is
+    /// saved, because the empty history in memory is not the user's.
+    /// </summary>
+    public string? LoadFailure { get; private set; }
+
+    public HistoryStore(SafeFile file, KeyManager keys, Func<List<PeerId.Contact>> contacts)
     {
-        // Explicit rather than inherited from ConfigStore's own guard: the test
-        // host can open the real DPAPI key, so this file is the one that must
-        // never be the real one. See TestIsolation.
-        _path = TestIsolation.IsActive
-            ? TestIsolation.ScratchPath("history.enc")
-            : ConfigStore.Shared.HistoryFilePath;
+        _file = file;
+        _keys = keys;
+        _contacts = contacts;
         Load();
     }
 
     // MARK: - Load
 
-    private void Load()
+    /// <summary>Safe to call again after a failure.</summary>
+    public void Load()
     {
-        if (!File.Exists(_path)) return;
+        // Without the right key every history file looks damaged.
+        LoadFailure = _keys.Failure;
+        if (LoadFailure is not null) return;
+
+        var outcome = _file.Load(data => Decode(data, _keys.PrivateKey));
+        if (outcome.Value is not null) Adopt(outcome.Value);
+        switch (outcome.Result)
+        {
+            case SafeFile.Result.Partial:
+                Save();
+                StartupNotices.Add("Some messages in your history could not be read and were left out. " +
+                    $"The original file was kept as {outcome.Kept}.");
+                break;
+            case SafeFile.Result.Restored:
+                StartupNotices.Add("Your message history file was missing or damaged, so the last good copy was restored. " +
+                    "The most recent messages may be missing." +
+                    (outcome.Kept is null ? "" : $" The damaged file was kept as {outcome.Kept}."));
+                break;
+            case SafeFile.Result.Lost:
+                StartupNotices.Add("Your message history could not be opened: the file is damaged, or it belongs to a " +
+                    $"different identity key. LAN Messenger started a new history and kept the old file as {outcome.Kept}.");
+                break;
+            case SafeFile.Result.Blocked:
+                LoadFailure = outcome.Reason ?? "unknown error";
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Decrypts a history file. An entry that does not decode is left out alone:
+    /// decoding the whole file in one go made one bad entry cost every message.
+    /// </summary>
+    private static SafeFile.Decoded<Dictionary<string, List<MessageEntry>>> Decode(byte[] data, Key key)
+    {
+        var plaintext = HistoryCrypto.DecryptHistory(SafeFile.Text(data), key);
         try
         {
-            var fileJson = File.ReadAllText(_path);
-            var plaintext = HistoryCrypto.DecryptHistory(fileJson, KeyManager.Shared.PrivateKey);
-            var raw = JsonSerializer.Deserialize<Dictionary<string, List<MessageEntry>>>(plaintext);
-            var capped = raw?.ToDictionary(
-                kv => kv.Key,
-                kv => kv.Value.TakeLast(MaxEntriesPerPeer).ToList()
-            ) ?? [];
+            var all = JsonSerializer.Deserialize<Dictionary<string, List<MessageEntry>>>(plaintext);
+            if (all is not null && all.Values.All(list => list is not null && list.All(IsUsable)))
+                return new(all, Complete: true);
+        }
+        catch (JsonException) { }
 
-            // Re-file anything still named by address. Idempotent: a key is
-            // already an id, so a history that has been migrated passes through
-            // untouched and nothing is written.
-            var contacts = ConfigStore.Shared.Config.Contacts
-                .Select(c => new PeerId.Contact(c.PublicKeyB64, c.LastIP)).ToList();
-            var (rekeyed, moved) = PeerId.Rekey(capped, contacts, MaxEntriesPerPeer);
-            _history = rekeyed;
-            if (moved.Count > 0)
+        using var doc = JsonDocument.Parse(plaintext);
+        var history = new Dictionary<string, List<MessageEntry>>();
+        var dropped = 0;
+        foreach (var bucket in doc.RootElement.EnumerateObject())
+        {
+            if (bucket.Value.ValueKind != JsonValueKind.Array) { dropped++; continue; }
+            var list = history[bucket.Name] = [];
+            foreach (var item in bucket.Value.EnumerateArray())
             {
-                var unattributed = moved.Values.Count(PeerId.IsLegacy);
-                LanLogger.Info("History",
-                    $"re-filed {moved.Count} conversation(s) from address to identity key"
-                    + (unattributed > 0 ? $" ({unattributed} kept under their address: no single contact owned it)" : ""));
-                Save();
+                MessageEntry? entry = null;
+                try { entry = item.Deserialize<MessageEntry>(); } catch (JsonException) { }
+                if (IsUsable(entry)) list.Add(entry!);
+                else dropped++;
             }
         }
-        catch { _history = []; }
+        LanLogger.Warn("History", $"{dropped} unreadable item(s) left out");
+        return new(history, Complete: false);
+    }
+
+    // An explicit null is not an error to the serializer, only to whatever
+    // reads the text later.
+    private static bool IsUsable(MessageEntry? entry) =>
+        entry is { Sender: not null, Text: not null, Status: not null };
+
+    /// <summary>Takes over a freshly decoded history.</summary>
+    private void Adopt(Dictionary<string, List<MessageEntry>> raw)
+    {
+        var capped = raw.ToDictionary(kv => kv.Key, kv => kv.Value.TakeLast(MaxEntriesPerPeer).ToList());
+
+        // Re-file anything still named by address. Idempotent: a key is
+        // already an id, so a history that has been migrated passes through
+        // untouched and nothing is written.
+        var (rekeyed, moved) = PeerId.Rekey(capped, _contacts(), MaxEntriesPerPeer);
+        _history = rekeyed;
+        if (moved.Count > 0)
+        {
+            var unattributed = moved.Values.Count(PeerId.IsLegacy);
+            LanLogger.Info("History",
+                $"re-filed {moved.Count} conversation(s) from address to identity key"
+                + (unattributed > 0 ? $" ({unattributed} kept under their address: no single contact owned it)" : ""));
+            Save();
+        }
+    }
+
+    /// <summary>
+    /// Adds the Python app's history, encrypted under the current key, to this
+    /// one. False when there is a file and it could not be read. Caller persists.
+    /// </summary>
+    public bool ImportPythonHistory(string path)
+    {
+        if (!File.Exists(path)) return true;
+        try
+        {
+            var old = Decode(File.ReadAllBytes(path), _keys.PrivateKey).Value;
+            var (rekeyed, _) = PeerId.Rekey(old, _contacts(), MaxEntriesPerPeer);
+            foreach (var (peer, entries) in rekeyed)
+                _history[peer] = PeerId.Merge([Entries(peer), entries], MaxEntriesPerPeer);
+            LanLogger.Info("History", $"imported {rekeyed.Count} conversation(s) from the Python app");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LanLogger.Error("History", $"the Python app's history could not be read: {ex.Message}");
+            return false;
+        }
     }
 
     // MARK: - Save
@@ -128,6 +224,11 @@ public sealed class HistoryStore
     // newest snapshot and earlier ones are skipped.
     public void Save()
     {
+        if (LoadFailure is not null)
+        {
+            LanLogger.Error("Storage", "history.enc not saved: it was never loaded");
+            return;
+        }
         byte[] snapshot;
         try
         {
@@ -137,28 +238,51 @@ public sealed class HistoryStore
             );
             snapshot = JsonSerializer.SerializeToUtf8Bytes(trimmed);
         }
-        catch { return; }
+        catch (Exception ex)
+        {
+            LanLogger.Error("Storage", $"history.enc could not be encoded: {ex.GetType().Name}: {ex.Message}");
+            return;
+        }
         Interlocked.Exchange(ref _dirtySnapshot, snapshot);
         Task.Run(FlushAsync);
     }
 
-    private async Task FlushAsync()
+    private async Task<bool> FlushAsync()
     {
         await _lock.WaitAsync().ConfigureAwait(false);
         try
         {
             var snapshot = Interlocked.Exchange(ref _dirtySnapshot, null);
-            if (snapshot is null) return;   // a newer flush already wrote it
-            var fileJson = HistoryCrypto.EncryptHistory(snapshot, KeyManager.Shared.PrivateKey);
-            var path = _path;
-            // Write-to-temp + atomic replace so a crash mid-write can't leave a
-            // truncated (undecryptable) history file behind.
-            var tmp = path + ".tmp";
-            await File.WriteAllTextAsync(tmp, fileJson).ConfigureAwait(false);
-            File.Move(tmp, path, overwrite: true);
+            if (snapshot is null) return true;   // a newer flush already wrote it
+            try
+            {
+                var fileJson = HistoryCrypto.EncryptHistory(snapshot, _keys.PrivateKey);
+                if (_file.Write(Encoding.UTF8.GetBytes(fileJson))) return true;   // SafeFile logged why not
+            }
+            catch (Exception ex)
+            {
+                LanLogger.Error("Storage", $"history.enc could not be encrypted: {ex.Message}");
+            }
+            // Put it back, unless something newer is waiting, so that the next
+            // save or Flush tries again.
+            Interlocked.CompareExchange(ref _dirtySnapshot, snapshot, null);
+            return false;
         }
-        catch { }
         finally { _lock.Release(); }
+    }
+
+    /// <summary>
+    /// Writes what has not reached the disk yet, waiting at most
+    /// <paramref name="timeout"/>. Saves finish in the background, so without
+    /// this, quitting right after a message arrived could end the process before
+    /// it was written. False when it ran out of time or the write failed.
+    /// </summary>
+    public bool Flush(TimeSpan timeout)
+    {
+        var flush = Task.Run(FlushAsync);
+        if (flush.Wait(timeout)) return flush.Result;
+        LanLogger.Error("Storage", $"history.enc was not written within {timeout.TotalSeconds}s");
+        return false;
     }
 
     // MARK: - Mutations (call from UI thread)

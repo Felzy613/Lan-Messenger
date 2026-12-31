@@ -14,8 +14,8 @@ namespace LanMessenger.Core.Persistence;
 /// unambiguous signal.
 ///
 /// Every persistence singleton — <see cref="HistoryStore"/>,
-/// <see cref="ConfigStore"/>, <c>LanLogger</c> — resolves its location through
-/// this. A new one must too.
+/// <see cref="ConfigStore"/>, <c>LanLogger</c>, <c>KeyManager</c> — resolves its
+/// location through this. A new one must too.
 /// </summary>
 public static class TestIsolation
 {

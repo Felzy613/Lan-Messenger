@@ -252,12 +252,13 @@ public sealed partial class SettingsPage : Page
         CheckUpdatesBtn.IsEnabled = false;
         try
         {
-            var info = _model is not null
+            var check = _model is not null
                 ? await _model.CheckForUpdatesAsync(silent: false)
                 : await UpdateService.Shared.CheckAsync(ConfigStore.Shared.Config.UpdateRepo);
-            ShowStatus(UpdateStatusText, info is null
-                ? "You're up to date."
-                : $"Update available: v{info.Version}");
+            ShowStatus(UpdateStatusText,
+                check.Error is { } error           ? $"Couldn't check for updates: {error}"
+                : check.Available is { } available ? $"Update available: v{available.Version}"
+                                                   : "You're up to date.");
             RefreshUpdateUI();
         }
         finally { CheckUpdatesBtn.IsEnabled = true; }

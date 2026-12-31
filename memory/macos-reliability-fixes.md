@@ -99,6 +99,9 @@ with a 15 s cooldown, mirroring the Windows fix.
 
 ### Local dev-machine test hazard (not a code bug — do not "fix" by editing KeyManager/HistoryStore)
 
+> No longer applies: under tests `KeyManager` keeps its key in memory and never
+> opens the Keychain (see `data-safety.md`), so no test needs skipping.
+
 `MessageStatusTests.testHistoryStoreUpdateStatusIsRankAware` calls
 `HistoryStore.shared`, whose lazy singleton init reads
 `~/Library/Application Support/LanMessenger/history.enc` and, if it exists,

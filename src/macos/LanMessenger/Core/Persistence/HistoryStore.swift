@@ -123,7 +123,13 @@ final class HistoryStore {
     static let shared = HistoryStore()
     static let maxEntriesPerPeer = 200
 
-    private let fileURL: URL
+    private let file: SafeFile
+    private let keys: KeyManager
+    private let contacts: () -> [PeerID.Contact]
+
+    /// Why the history could not be opened, or nil. While it is set nothing is
+    /// saved, because the empty history in memory is not the user's.
+    private(set) var loadFailure: String?
 
     // Serial queue that owns all encrypt-and-write work. Keeping saves serial
     // means rapid back-to-back calls (receive file + mark read, etc.) never
@@ -134,51 +140,132 @@ final class HistoryStore {
         qos: .background
     )
 
+    // The newest state not yet on disk, and the key it belongs under. A save
+    // replaces it rather than queueing behind it, and one that fails puts it
+    // back, so the next save or `flush` tries again.
+    private struct Snapshot {
+        let plaintext: Data
+        let key: Curve25519.KeyAgreement.PrivateKey
+    }
+    private var pending: Snapshot?
+    private let pendingLock = NSLock()
+
     // All loaded conversations, keyed by conversation id (`PeerID`).
     private(set) var history: [String: [MessageEntry]] = [:]
 
-    private init() {
-        // Explicit rather than inherited from ConfigStore's own guard: the test
-        // process can open the real keychain key, so this file is the one that
-        // must never be the real one. See TestIsolation.
-        fileURL = TestIsolation.isActive
-            ? TestIsolation.scratchURL("history.enc")
-            : ConfigStore.shared.historyFileURL
+    private convenience init() {
+        // Explicit rather than inherited from ConfigStore's own guard: this
+        // file is the one that must never be the real one. See TestIsolation.
+        self.init(
+            file: SafeFile(url: TestIsolation.isActive
+                ? TestIsolation.scratchURL("history.enc")
+                : ConfigStore.shared.historyFileURL),
+            keys: .shared,
+            contacts: {
+                ConfigStore.shared.config.contacts.map {
+                    PeerID.Contact(publicKeyB64: $0.publicKeyB64, lastIP: $0.lastIP)
+                }
+            })
+    }
+
+    init(file: SafeFile, keys: KeyManager, contacts: @escaping () -> [PeerID.Contact]) {
+        self.file = file
+        self.keys = keys
+        self.contacts = contacts
         load()
     }
 
     // MARK: - Load
 
-    private func load() {
-        guard FileManager.default.fileExists(atPath: fileURL.path),
-              let fileJSON = try? String(contentsOf: fileURL, encoding: .utf8) else { return }
-        do {
-            let plaintext = try HistoryCrypto.decryptHistory(
-                fileJSON: fileJSON,
-                privateKey: KeyManager.shared.privateKey
-            )
-            guard let raw = try? JSONDecoder().decode([String: [MessageEntry]].self, from: plaintext) else { return }
-            let capped = raw.mapValues { Array($0.suffix(Self.maxEntriesPerPeer)) }
+    /// Safe to call again after a failure.
+    func load() {
+        // Without the right key every history file looks damaged.
+        if let failure = keys.failure {
+            loadFailure = failure
+            return
+        }
+        loadFailure = nil
+        let key = keys.privateKey
+        switch file.load({ try Self.decode($0, key: key) }) {
+        case .missing:
+            break
+        case .loaded(let value):
+            adopt(value)
+        case .partial(let value, let kept):
+            adopt(value)
+            save()
+            StartupNotices.add("Some messages in your history could not be read and were left out. "
+                + "The original file was kept as \(kept.path).")
+        case .restored(let value, let kept):
+            adopt(value)
+            StartupNotices.add("Your message history file was missing or damaged, so the last good copy was restored. "
+                + "The most recent messages may be missing."
+                + (kept.map { " The damaged file was kept as \($0.path)." } ?? ""))
+        case .lost(let kept):
+            StartupNotices.add("Your message history could not be opened: the file is damaged, or it belongs to a "
+                + "different identity key. LAN Messenger started a new history and kept the old file as \(kept.path).")
+        case .blocked(let reason):
+            loadFailure = reason
+        }
+    }
 
-            // Re-file anything still named by address. Idempotent: a key is
-            // already an id, so a history that has been migrated passes
-            // through untouched and nothing is written.
-            let contacts = ConfigStore.shared.config.contacts.map {
-                PeerID.Contact(publicKeyB64: $0.publicKeyB64, lastIP: $0.lastIP)
+    /// Decrypts a history file. An entry that does not decode is left out alone:
+    /// decoding the whole file in one go made one bad entry cost every message.
+    private static func decode(
+        _ data: Data, key: Curve25519.KeyAgreement.PrivateKey
+    ) throws -> SafeFile.Decoded<[String: [MessageEntry]]> {
+        let plaintext = try HistoryCrypto.decryptHistory(
+            fileJSON: String(decoding: data, as: UTF8.self), privateKey: key)
+        if let all = try? JSONDecoder().decode([String: [MessageEntry]].self, from: plaintext) {
+            return (all, true)
+        }
+        let buckets = try JSONDecoder().decode([String: Readable<[Readable<MessageEntry>]>].self, from: plaintext)
+        let entries = buckets.compactMapValues { $0.value?.compactMap(\.value) }
+        let dropped = buckets.values.reduce(0) { $0 + ($1.value.map { $0.filter { $0.value == nil }.count } ?? 1) }
+        NetLogger.warn("History", "\(dropped) unreadable item(s) left out")
+        return (entries, false)
+    }
+
+    /// Decodes to nil instead of failing the array or dictionary it sits in.
+    private struct Readable<Value: Decodable>: Decodable {
+        let value: Value?
+        init(from decoder: Decoder) throws { value = try? Value(from: decoder) }
+    }
+
+    /// Takes over a freshly decoded history.
+    private func adopt(_ raw: [String: [MessageEntry]]) {
+        let capped = raw.mapValues { Array($0.suffix(Self.maxEntriesPerPeer)) }
+
+        // Re-file anything still named by address. Idempotent: a key is
+        // already an id, so a history that has been migrated passes
+        // through untouched and nothing is written.
+        let (rekeyed, moved) = PeerID.rekey(history: capped, contacts: contacts(),
+                                            cap: Self.maxEntriesPerPeer)
+        history = rekeyed
+        if !moved.isEmpty {
+            let unattributed = moved.values.filter(PeerID.isLegacy).count
+            NetLogger.info("History",
+                "re-filed \(moved.count) conversation(s) from address to identity key"
+                + (unattributed > 0 ? " (\(unattributed) kept under their address: no single contact owned it)" : ""))
+            save()
+        }
+    }
+
+    /// Adds the Python app's history, encrypted under `key`, to this one. False
+    /// when there is a file and it could not be read. The caller saves.
+    func importPythonHistory(from url: URL, key: Curve25519.KeyAgreement.PrivateKey) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path) else { return true }
+        do {
+            let old = try Self.decode(try Data(contentsOf: url), key: key).value
+            let (rekeyed, _) = PeerID.rekey(history: old, contacts: contacts(), cap: Self.maxEntriesPerPeer)
+            for (peer, entries) in rekeyed {
+                history[peer] = PeerID.merge([history[peer] ?? [], entries], cap: Self.maxEntriesPerPeer)
             }
-            let (rekeyed, moved) = PeerID.rekey(history: capped, contacts: contacts,
-                                                cap: Self.maxEntriesPerPeer)
-            history = rekeyed
-            if !moved.isEmpty {
-                let unattributed = moved.values.filter(PeerID.isLegacy).count
-                NetLogger.info("History",
-                    "re-filed \(moved.count) conversation(s) from address to identity key"
-                    + (unattributed > 0 ? " (\(unattributed) kept under their address: no single contact owned it)" : ""))
-                save()
-            }
+            NetLogger.info("History", "imported \(rekeyed.count) conversation(s) from the Python app")
+            return true
         } catch {
-            // Corrupted or wrong key — start fresh
-            history = [:]
+            NetLogger.error("History", "the Python app's history could not be read: \(error)")
+            return false
         }
     }
 
@@ -187,7 +274,7 @@ final class HistoryStore {
     // Non-blocking save: JSON-encode on the calling thread (always main, fast —
     // typically < 5 ms for the full 200-message-per-peer cap), then hand the
     // opaque Data blob to a serial background queue for AES-GCM encryption and
-    // the atomic file write.  Both of those operations can take 50–300 ms on a
+    // the atomic file writes.  Both of those operations can take 50–300 ms on a
     // loaded system; keeping them off the main thread prevents the spinning
     // beachball that previously appeared whenever a file transfer completed or
     // a message was received.
@@ -196,23 +283,54 @@ final class HistoryStore {
     // dict) is never accessed from multiple threads.  The resulting Data object
     // is an independent heap allocation safe to pass across the thread boundary.
     func save() {
-        let trimmed = history.mapValues { Array($0.suffix(Self.maxEntriesPerPeer)) }
-        guard let plaintext = try? JSONEncoder().encode(trimmed) else { return }
-
-        // Capture values that must be read on the main actor before we leave it.
-        // KeyManager.shared.privateKey is a CryptoKit value type — safe to copy.
-        let url = fileURL
-        let key = KeyManager.shared.privateKey
-
-        saveQueue.async {
-            do {
-                let fileJSON = try HistoryCrypto.encryptHistory(
-                    plaintext: plaintext,
-                    privateKey: key
-                )
-                try fileJSON.write(to: url, atomically: true, encoding: .utf8)
-            } catch {}
+        guard loadFailure == nil else {
+            NetLogger.error("Storage", "history.enc not saved: it was never loaded")
+            return
         }
+        let trimmed = history.mapValues { Array($0.suffix(Self.maxEntriesPerPeer)) }
+        do {
+            // The key is a CryptoKit value type, so it is copied here with the
+            // entries it belongs to.
+            let snapshot = Snapshot(plaintext: try JSONEncoder().encode(trimmed), key: keys.privateKey)
+            pendingLock.withLock { pending = snapshot }
+        } catch {
+            NetLogger.error("Storage", "history.enc could not be encoded: \(error)")
+            return
+        }
+        saveQueue.async { self.writePending() }
+    }
+
+    // Runs on saveQueue only, which is what keeps saves in order.
+    private func writePending() {
+        let next = pendingLock.withLock { () -> Snapshot? in
+            defer { pending = nil }
+            return pending
+        }
+        guard let snapshot = next else { return }   // a later save took it along
+        do {
+            let fileJSON = try HistoryCrypto.encryptHistory(plaintext: snapshot.plaintext, privateKey: snapshot.key)
+            if file.write(Data(fileJSON.utf8)) { return }   // SafeFile logged why not
+        } catch {
+            NetLogger.error("Storage", "history.enc could not be encrypted: \(error)")
+        }
+        pendingLock.withLock { if pending == nil { pending = snapshot } }
+    }
+
+    /// Writes what has not reached the disk yet, waiting at most `timeout`.
+    /// Saves run at background priority, so without this, quitting right after a
+    /// message arrived could end the process before it was written. False when
+    /// it ran out of time or the write failed.
+    @discardableResult
+    func flush(timeout: TimeInterval) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        // The higher priority also carries the saves queued ahead of it.
+        saveQueue.async(qos: .userInitiated, flags: .enforceQoS) {
+            self.writePending()
+            done.signal()
+        }
+        let finished = done.wait(timeout: .now() + timeout) == .success
+        if !finished { NetLogger.error("Storage", "history.enc was not written within \(timeout)s") }
+        return finished && pendingLock.withLock { pending == nil }
     }
 
     // MARK: - Mutations

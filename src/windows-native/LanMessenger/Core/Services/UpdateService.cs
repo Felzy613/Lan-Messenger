@@ -9,22 +9,37 @@ using System.Text.Json;
 namespace LanMessenger.Core.Services;
 
 // Represents an available update found on GitHub Releases.
-// Sha256Url is null for releases that pre-date SHA256 sidecar publishing.
+// Sha256Url is null when the feed did not list the sidecar.
 public sealed record UpdateInfo(string Version, string Notes, Uri DownloadUrl, Uri? Sha256Url, long ExpectedSize);
+
+/// <summary>
+/// What a check found. With neither set this version is the newest. An Error
+/// means the question was not answered, which is not the same thing.
+/// </summary>
+public sealed record UpdateCheck(UpdateInfo? Available = null, string? Error = null);
+
+/// <summary>An update that was stopped, in words for the user.</summary>
+public sealed class UpdateException(string message) : Exception(message);
 
 public enum UpdateProgressState { Idle, Downloading, Verifying, Installing, Failed }
 
 public sealed record UpdateProgress(UpdateProgressState State, double Fraction = 0, string? Message = null);
 
 // Fetches updates from GitHub Releases, picks the Windows installer asset,
-// downloads and verifies it (SHA256 when a .sha256 sidecar is present), then
-// spawns the Inno Setup installer in silent mode and exits.
+// downloads it and verifies its SHA256, then spawns the Inno Setup installer in
+// silent mode and exits.
+//
+// Until the installer is known to be running this version stays open and shows
+// what went wrong. After that a small hidden script waits for the installer and
+// reopens the app if it is not running by then, and that launch reports an
+// update that did not take (FinishPreviousUpdate).
 //
 // Release layout (matching .github/workflows/release.yml):
 //   - Combined tag:      release-winX.Y.Z-macA.B.C   ← preferred
 //   - Per-platform tag:  windows-vX.Y.Z               ← fallback
 //   - Asset:             LanMessenger-Setup-X.Y.Z.exe
-//   - Sidecar:           LanMessenger-Setup-X.Y.Z.exe.sha256  (optional)
+//   - Sidecar:           LanMessenger-Setup-X.Y.Z.exe.sha256  (required;
+//                        always on the per-platform release)
 public sealed class UpdateService
 {
     public static UpdateService Shared { get; } = new();
@@ -53,10 +68,10 @@ public sealed class UpdateService
 
     // MARK: - Check
 
-    public async Task<UpdateInfo?> CheckAsync(string repo, CancellationToken ct = default)
+    public async Task<UpdateCheck> CheckAsync(string repo, CancellationToken ct = default)
     {
         repo = repo?.Trim() ?? "";
-        if (string.IsNullOrWhiteSpace(repo)) { Log("CheckAsync: empty repo"); return null; }
+        if (string.IsNullOrWhiteSpace(repo)) { Log("CheckAsync: empty repo"); return new(Error: "no update repo is set"); }
 
         // per_page=100 rather than GitHub's default 30: every version ships as
         // up to three releases (macos-v, windows-v, combined), so 30 is only
@@ -70,24 +85,24 @@ public sealed class UpdateService
             if (!resp.IsSuccessStatusCode)
             {
                 Log($"HTTP {(int)resp.StatusCode} from GitHub");
-                return null;
+                return new(Error: $"GitHub returned status {(int)resp.StatusCode}");
             }
             var json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Array) { Log("Unexpected JSON shape"); return null; }
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) { Log("Unexpected JSON shape"); return new(Error: "the release feed could not be read"); }
 
             var picked = PickLatestWindows(doc.RootElement);
-            if (picked is null) { Log("No Windows release found"); return null; }
+            if (picked is null) { Log("No Windows release found"); return new(Error: "no Windows version was found in the release feed"); }
 
             if (CompareVersions(picked.Version, CurrentVersion) > 0)
             {
                 Log($"Update available: {picked.Version} (we're on {CurrentVersion})");
-                return picked;
+                return new(Available: picked);
             }
             Log($"Already on latest ({CurrentVersion} >= {picked.Version})");
-            return null;
+            return new();
         }
-        catch (Exception ex) { Log($"Check failed: {ex.Message}"); return null; }
+        catch (Exception ex) { Log($"Check failed: {ex.Message}"); return new(Error: ex.Message); }
     }
 
     // MARK: - Download + verify + install
@@ -125,59 +140,31 @@ public sealed class UpdateService
                 if (string.IsNullOrWhiteSpace(fileName) || !fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                     fileName = $"LanMessenger-Setup-{info.Version}.exe";
                 var setupPath = Path.Combine(stagingDir, fileName);
-                if (File.Exists(setupPath)) File.Delete(setupPath);
+                // Installers of earlier updates, and this one's if it was tried before.
+                foreach (var old in Directory.GetFiles(stagingDir).Where(f => f != lockPath))
+                    try { File.Delete(old); } catch (Exception ex) { Log($"Could not remove {old}: {ex.Message}"); }
+                RequireDiskSpace();
 
-                // Step 1: fetch the expected SHA256 (if sidecar was published)
-                string? expectedSHA256 = null;
-                if (info.Sha256Url is not null)
-                {
-                    Log($"Fetching SHA256 sidecar: {info.Sha256Url}");
-                    expectedSHA256 = await FetchSHA256SidecarAsync(info.Sha256Url, ct).ConfigureAwait(false);
-                    if (expectedSHA256 is not null)
-                        Log($"Expected SHA256: {expectedSHA256}");
-                    else
-                        Log("SHA256 sidecar unavailable — integrity check will use size only");
-                }
+                // Step 1: the checksum, before anything large is downloaded for nothing.
+                onProgress?.Invoke(new(UpdateProgressState.Downloading, 0));
+                var expectedSHA256 = await ExpectedSha256Async(SidecarCandidates(info), FetchTextAsync, ct: ct).ConfigureAwait(false);
+                Log($"Expected SHA256: {expectedSHA256}");
 
                 // Step 2: download
-                onProgress?.Invoke(new(UpdateProgressState.Downloading, 0));
                 Log($"Downloading {info.DownloadUrl} → {setupPath}");
                 await DownloadAsync(info.DownloadUrl, setupPath, info.ExpectedSize, p =>
                     onProgress?.Invoke(new(UpdateProgressState.Downloading, p * 0.9)), ct).ConfigureAwait(false);
+                Log($"Download complete ({new FileInfo(setupPath).Length} bytes)");
 
-                // Step 3: verify size
-                var actualSize = new FileInfo(setupPath).Length;
-                if (actualSize < 512 * 1024)
-                {
-                    Log($"Downloaded file too small ({actualSize} bytes) — refusing to install");
-                    onProgress?.Invoke(new(UpdateProgressState.Failed, 1, "Downloaded file looks corrupt"));
-                    return false;
-                }
-                if (info.ExpectedSize > 0 && Math.Abs(actualSize - info.ExpectedSize) > 64 * 1024)
-                {
-                    Log($"Size mismatch: expected {info.ExpectedSize}, got {actualSize}");
-                    onProgress?.Invoke(new(UpdateProgressState.Failed, 1, "Size mismatch — refusing to install"));
-                    return false;
-                }
-                Log($"Download complete ({actualSize} bytes)");
-
-                // Step 4: verify SHA256 (if available)
+                // Step 3: verify SHA256
                 onProgress?.Invoke(new(UpdateProgressState.Verifying, 0.9));
-                if (expectedSHA256 is not null)
-                {
-                    Log("Verifying SHA256…");
-                    var actualSHA256 = await ComputeSHA256HexAsync(setupPath, ct).ConfigureAwait(false);
-                    Log($"Actual SHA256:   {actualSHA256}");
-                    if (!string.Equals(actualSHA256, expectedSHA256, StringComparison.OrdinalIgnoreCase))
-                    {
-                        Log("SHA256 mismatch — refusing to install");
-                        onProgress?.Invoke(new(UpdateProgressState.Failed, 1, "Integrity check failed — download may be corrupt"));
-                        return false;
-                    }
-                    Log("SHA256 verified ✓");
-                }
+                var actualSHA256 = await ComputeSHA256HexAsync(setupPath, ct).ConfigureAwait(false);
+                Log($"Actual SHA256:   {actualSHA256}");
+                if (!string.Equals(actualSHA256, expectedSHA256, StringComparison.OrdinalIgnoreCase))
+                    throw new UpdateException("Integrity check failed — download may be corrupt");
+                Log("SHA256 verified ✓");
 
-                // Step 5: launch installer
+                // Step 4: launch installer
                 onProgress?.Invoke(new(UpdateProgressState.Installing, 1));
                 Log("Launching installer in silent mode");
 
@@ -193,32 +180,29 @@ public sealed class UpdateService
                 // Remove Zone.Identifier so ShellExecute elevation proceeds cleanly.
                 try { File.Delete(setupPath + ":Zone.Identifier"); } catch { }
 
-                var psi = new ProcessStartInfo(setupPath)
-                {
-                    Arguments = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS",
-                    UseShellExecute = true,
-                    Verb = "runas",
-                };
+                // Both before anything can close this copy: the installer may do that itself.
+                var pendingPath = Path.Combine(stagingDir, PendingFileName);
+                File.WriteAllText(pendingPath, JsonSerializer.Serialize(
+                    new PendingUpdate(CurrentVersion, info.Version, Path.GetFileNameWithoutExtension(setupPath))));
                 try
                 {
-                    Process.Start(psi);
+                    using var installer = StartInstaller(setupPath);
+                    if (installer is not null)
+                    {
+                        StartRelauncher(stagingDir, installer.Id);
+                        if (StoppedEarly(installer) is { } code)
+                            throw new UpdateException($"The installer stopped with code {code}. Nothing was changed.");
+                    }
                 }
-                catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+                catch
                 {
-                    Log("UAC prompt declined by user");
-                    onProgress?.Invoke(new(UpdateProgressState.Failed, 1, "Update canceled"));
-                    return false;
-                }
-                catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 5)
-                {
-                    // Elevation handoff succeeded; installer starts after UAC approval.
-                    Log($"ShellExecute elevation handoff (error 5); scheduling exit");
+                    try { File.Delete(pendingPath); } catch { }
+                    throw;
                 }
 
                 Log("Installer spawned — force-exiting so the installer can replace files");
-                _ = Task.Run(async () =>
+                _ = Task.Run(() =>
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
                     // Environment.Exit is synchronous and kills the process immediately,
                     // unlike Application.Current.Exit() which queues an async WinUI shutdown
                     // and can leave file handles open long enough to block the installer.
@@ -235,6 +219,206 @@ public sealed class UpdateService
             return false;
         }
         finally { _gate.Release(); }
+    }
+
+    // MARK: - Around the installer
+
+    /// <summary>
+    /// Starts the installer elevated. Throws whenever it did not start, so that
+    /// this version stays open; null means it runs but cannot be watched.
+    /// </summary>
+    private static Process? StartInstaller(string setupPath)
+    {
+        try
+        {
+            return Process.Start(new ProcessStartInfo(setupPath)
+            {
+                Arguments = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS",
+                UseShellExecute = true,
+                Verb = "runas",
+            });
+        }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            Log("UAC prompt declined by user");
+            throw new UpdateException("Update canceled");
+        }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            // Error 5 (access denied) used to be taken for "it will start after
+            // the prompt", and the app closed itself for an installer that was
+            // never coming. Only an installer that is there counts.
+            Log($"ShellExecute failed with error {ex.NativeErrorCode}: {ex.Message}");
+            Thread.Sleep(1000);
+            return Process.GetProcessesByName(Path.GetFileNameWithoutExtension(setupPath)).FirstOrDefault()
+                ?? throw new UpdateException($"Windows did not start the installer: {ex.Message}");
+        }
+    }
+
+    // Installing takes longer than two seconds, so an installer that is gone by
+    // then with an error gave up before it touched anything.
+    private static int? StoppedEarly(Process installer)
+    {
+        try { return installer.WaitForExit(2000) && installer.ExitCode != 0 ? installer.ExitCode : null; }
+        catch (Exception ex) { Log($"Could not watch the installer: {ex.Message}"); return null; }
+    }
+
+    // The installer replaces the app file by file, so running out of space half
+    // way would leave neither version.
+    private static void RequireDiskSpace()
+    {
+        long needed, free;
+        try
+        {
+            needed = new DirectoryInfo(AppContext.BaseDirectory)
+                .EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length);
+            free = new DriveInfo(Path.GetPathRoot(AppContext.BaseDirectory)!).AvailableFreeSpace;
+        }
+        catch (Exception ex) { Log($"Could not check disk space: {ex.Message}"); return; }
+        if (free < needed)
+            throw new UpdateException($"Not enough disk space: {needed / 1_000_000} MB is needed, {free / 1_000_000} MB is free");
+    }
+
+    /// <summary>
+    /// Waits for the installer to finish, then opens the app if nothing else
+    /// did. The installer opens the new version itself; this is for when it
+    /// fails, which used to leave the user with no app running and no reason.
+    /// </summary>
+    public const string RelaunchScript = """
+        param([int]$InstallerPid, [string]$App, [int]$Grace = 5)
+        $ErrorActionPreference = 'SilentlyContinue'
+        for ($i = 0; $i -lt 900 -and (Get-Process -Id $InstallerPid); $i++) { Start-Sleep -Seconds 1 }
+        Start-Sleep -Seconds $Grace
+        $name = [IO.Path]::GetFileNameWithoutExtension($App)
+        if (-not (Get-Process -Name $name)) { Start-Process -FilePath $App }
+        """;
+
+    private static void StartRelauncher(string stagingDir, int installerPid)
+    {
+        try
+        {
+            var script = Path.Combine(stagingDir, "relaunch.ps1");
+            File.WriteAllText(script, RelaunchScript);
+            RelauncherProcess(script, installerPid, Environment.ProcessPath!)?.Dispose();
+        }
+        catch (Exception ex) { Log($"Could not start the relauncher: {ex.Message}"); }
+    }
+
+    public static Process? RelauncherProcess(string script, int installerPid, string app, int grace = 5)
+    {
+        var psi = new ProcessStartInfo(
+            Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"))
+        {
+            UseShellExecute  = false,
+            CreateNoWindow   = true,
+            // Not the app's own folder, which the installer has to replace.
+            WorkingDirectory = Path.GetTempPath(),
+        };
+        foreach (var argument in new[]
+                 {
+                     "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
+                     "-InstallerPid", installerPid.ToString(), "-App", app, "-Grace", grace.ToString(),
+                 })
+            psi.ArgumentList.Add(argument);
+        return Process.Start(psi);
+    }
+
+    public sealed record PendingUpdate(string From, string To, string Installer);
+    public const string PendingFileName = "pending.json";
+
+    /// <summary>
+    /// What to tell the user about the update this launch follows: null when
+    /// there was none or it worked.
+    /// </summary>
+    public string? FinishPreviousUpdate() => FinishPreviousUpdate(
+        ConfigStore.Shared.UpdateStagingDirectory, CurrentVersion,
+        name => Process.GetProcessesByName(name).Length > 0);
+
+    public static string? FinishPreviousUpdate(string stagingDir, string running, Func<string, bool> isRunning)
+    {
+        var path = Path.Combine(stagingDir, PendingFileName);
+        if (!File.Exists(path)) return null;
+        try
+        {
+            var pending = JsonSerializer.Deserialize<PendingUpdate>(File.ReadAllText(path));
+            var updated = pending is null || CompareVersions(running, pending.To) >= 0;
+            // Opened by hand while the installer is still at work: too early to say.
+            if (!updated && isRunning(pending!.Installer)) return null;
+
+            foreach (var file in Directory.GetFiles(stagingDir))
+                try { File.Delete(file); } catch { }   // the installer may still be closing; the next update removes it
+            if (updated)
+            {
+                Log($"Updated {pending?.From} → {pending?.To}");
+                return null;
+            }
+            var message = $"The update to version {pending!.To} was not installed. You still have version {running}.";
+            Log(message);
+            return message;
+        }
+        catch (Exception ex) { Log($"Could not read {path}: {ex.Message}"); return null; }
+    }
+
+    // MARK: - Checksum
+
+    /// <summary>
+    /// Where the sidecar for <paramref name="info"/> can be. A combined release
+    /// carries only the installers, so after the one the feed listed comes the
+    /// address it always has on the per-platform release.
+    /// </summary>
+    public static List<Uri> SidecarCandidates(UpdateInfo info)
+    {
+        var asset = info.DownloadUrl.Segments[^1];
+        var perPlatform = new Uri(info.DownloadUrl, $"../windows-v{info.Version}/{asset}.sha256");
+        return new[] { info.Sha256Url, perPlatform }.OfType<Uri>().Distinct().ToList();
+    }
+
+    /// <summary>
+    /// The hex SHA256 the download has to match. Throws rather than returning
+    /// nothing: installing with only a size check is what this replaced.
+    /// </summary>
+    public static async Task<string> ExpectedSha256Async(
+        IEnumerable<Uri> candidates,
+        Func<Uri, CancellationToken, Task<(int Status, string Text)>> fetch,
+        int[]? retryDelays = null,
+        CancellationToken ct = default)
+    {
+        string? problem = null;
+        foreach (var url in candidates)
+        {
+            foreach (var delay in new[] { 0 }.Concat(retryDelays ?? [1000, 3000]))
+            {
+                if (delay > 0) await Task.Delay(delay, ct).ConfigureAwait(false);
+                try
+                {
+                    var (status, text) = await fetch(url, ct).ConfigureAwait(false);
+                    if (status == 200)
+                    {
+                        if (ParseSidecar(text) is { } hex) return hex;
+                        problem = "it is not a checksum file";
+                        break;
+                    }
+                    if (status == 404) break;
+                    problem = $"HTTP {status}";
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested) { problem = ex.Message; }
+            }
+        }
+        throw new UpdateException(problem is null
+            ? "Not installed: no checksum was published for this version, so the download can't be checked."
+            : $"Not installed: the checksum for this version could not be downloaded ({problem}). Try again later.");
+    }
+
+    /// <summary>"&lt;hex&gt;  &lt;filename&gt;" (sha256sum format) or just "&lt;hex&gt;".</summary>
+    public static string? ParseSidecar(string text) =>
+        text.Split([' ', '\t', '\r', '\n', '\uFEFF', '*'], StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault(p => p.Length == 64 && p.All(char.IsAsciiHexDigit))?.ToLowerInvariant();
+
+    private static async Task<(int Status, string Text)> FetchTextAsync(Uri url, CancellationToken ct)
+    {
+        Log($"Fetching SHA256 sidecar: {url}");
+        using var resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
+        return ((int)resp.StatusCode, await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
     }
 
     // MARK: - Release notes
@@ -479,23 +663,6 @@ public sealed class UpdateService
         return 0;
     }
 
-    // Downloads the .sha256 sidecar (tiny text file) and returns the hex hash.
-    // Returns null if unavailable or malformed.
-    private async Task<string?> FetchSHA256SidecarAsync(Uri url, CancellationToken ct)
-    {
-        try
-        {
-            using var resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode) return null;
-            var text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            // Accept "<hex>  <filename>" (sha256sum format) or just "<hex>".
-            var hex = text.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
-                          .FirstOrDefault(p => p.Length == 64 && p.All(c => "0123456789abcdefABCDEF".Contains(c)));
-            return hex?.ToLowerInvariant();
-        }
-        catch { return null; }
-    }
-
     // Streams a file through SHA256 and returns the lowercase hex digest.
     private static async Task<string> ComputeSHA256HexAsync(string filePath, CancellationToken ct)
     {
@@ -513,15 +680,37 @@ public sealed class UpdateService
     {
         using var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
-        var total = resp.Content.Headers.ContentLength ?? expectedSize;
+        var length = resp.Content.Headers.ContentLength;
         await using var src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         await using var dst = File.Create(destination);
+        var received = await CopyAsync(src, dst, length ?? expectedSize, TimeSpan.FromSeconds(60), onProgress, ct).ConfigureAwait(false);
+        if (length is { } whole && received != whole)
+            throw new UpdateException($"The download ended early ({received} of {whole} bytes)");
+    }
+
+    /// <summary>
+    /// Copies the download, giving up once nothing has arrived for
+    /// <paramref name="stall"/>. HttpClient's own timeout ends with the response
+    /// headers, so a connection that died half way kept "Downloading…" on screen
+    /// for ever.
+    /// </summary>
+    public static async Task<long> CopyAsync(Stream src, Stream dst, long total, TimeSpan stall,
+                                             Action<double>? onProgress, CancellationToken ct)
+    {
         var buffer = new byte[64 * 1024];
         long received = 0;
         var lastReport = DateTime.UtcNow;
-        int read;
-        while ((read = await src.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
+        while (true)
         {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(stall);
+            int read;
+            try { read = await src.ReadAsync(buffer, timeout.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new UpdateException($"The download stopped: nothing arrived for {stall.TotalSeconds:0} seconds");
+            }
+            if (read == 0) break;
             await dst.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
             received += read;
             var now = DateTime.UtcNow;
@@ -532,6 +721,7 @@ public sealed class UpdateService
             }
         }
         onProgress?.Invoke(1.0);
+        return received;
     }
 
     // Route through LanLogger's Update channel rather than appending to

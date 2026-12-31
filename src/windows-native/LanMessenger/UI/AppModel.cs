@@ -375,6 +375,11 @@ public sealed partial class AppModel : ObservableObject
         RemoteDesktopController.Shared.OnChanged = () =>
             _dq.TryEnqueue(() => RemoteSessionRunning = RemoteDesktopController.Shared.IsRunning);
 
+        // Before anything saves the config: the offer is only made while there
+        // is none, and the name below is the first thing that would create it.
+        CheckMigration();
+        ReportPreviousUpdate();
+
         // First launch: replace the bare "User" default with the OS account
         // name so peers immediately see something meaningful instead of "User".
         if (ConfigStore.Shared.Config.Username == "User")
@@ -441,7 +446,6 @@ public sealed partial class AppModel : ObservableObject
         MigrateConversationLists();
         LoadHistory();
         StartPeerTimeoutTimer();
-        CheckMigration();
         ScheduleAutoUpdateCheck();
         StartRelayPolling();
 
@@ -495,25 +499,46 @@ public sealed partial class AppModel : ObservableObject
 
     private void CheckMigration()
     {
-        if (!ConfigStore.Shared.NeedsMigration) return;
-        var keyB64 = ConfigStore.Shared.ImportPythonConfig();
-        PendingImportKeyB64 = keyB64;
-        ShowMigrationPrompt = true;
+        var store = ConfigStore.Shared;
+        if (store.NeedsMigration) store.ImportPythonConfig();
+        if (!store.Config.PythonImportPending) return;
+        PendingImportKeyB64 = store.PythonPrivateKey();
+        ShowMigrationPrompt = PendingImportKeyB64 is not null;
     }
 
     public void AcceptMigrationWithExistingKey()
     {
-        if (PendingImportKeyB64 is not null)
-            KeyManager.Shared.ImportFromBase64(PendingImportKeyB64);
         ShowMigrationPrompt = false;
+        if (PendingImportKeyB64 is not { } key) return;
         PendingImportKeyB64 = null;
+        try { KeyManager.Shared.ImportFromBase64(key); }
+        catch (Exception ex)
+        {
+            // Still pending in the config, so the question returns next launch.
+            LanLogger.Error("Migration", $"key import failed: {ex.Message}");
+            StartupNotices.Show("Your existing identity could not be imported",
+                $"{ex.Message}\n\nNothing was changed. LAN Messenger will ask again the next time it opens.");
+            return;
+        }
+        var historyPath = ConfigStore.Shared.PythonHistoryPath;
+        var imported = HistoryStore.Shared.ImportPythonHistory(historyPath);
+        // Even with nothing to import: what is on disk is still encrypted under
+        // the key that was just replaced.
+        HistoryStore.Shared.Save();
+        HistoryStore.Shared.Flush(TimeSpan.FromSeconds(5));
+        ConfigStore.Shared.FinishPythonImport();
         LoadHistory();
+        if (!imported)
+            StartupNotices.Show("Your old messages could not be imported",
+                "Your identity and contacts were imported, but the old history file could not be read. " +
+                $"It is still at {historyPath}.");
     }
 
     public void AcceptMigrationWithFreshKey()
     {
         ShowMigrationPrompt = false;
         PendingImportKeyB64 = null;
+        ConfigStore.Shared.FinishPythonImport();
     }
 
     // MARK: - Peers
@@ -1455,17 +1480,23 @@ public sealed partial class AppModel : ObservableObject
         _updateCheckTimer.Start();
     }
 
-    public async Task<UpdateInfo?> CheckForUpdatesAsync(bool silent)
+    // The app exits to be replaced, so an update that went wrong can only be
+    // reported by the next launch.
+    private void ReportPreviousUpdate()
     {
-        var info = await UpdateService.Shared.CheckAsync(ConfigStore.Shared.Config.UpdateRepo);
+        if (UpdateService.Shared.FinishPreviousUpdate() is not { } failure) return;
+        UpdateProgress = new(UpdateProgressState.Failed, 0, failure);
+        StartupNotices.Add(failure);
+    }
+
+    public async Task<UpdateCheck> CheckForUpdatesAsync(bool silent)
+    {
+        var check = await UpdateService.Shared.CheckAsync(ConfigStore.Shared.Config.UpdateRepo);
         ConfigStore.Shared.Config.LastUpdateCheck = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         ConfigStore.Shared.Save();
-        _dq.TryEnqueue(() =>
-        {
-            if (info is not null) AvailableUpdate = info;
-            else if (silent) AvailableUpdate = null;
-        });
-        return info;
+        // A check that failed says nothing about whether there is an update.
+        if (check.Error is null) _dq.TryEnqueue(() => AvailableUpdate = check.Available);
+        return check;
     }
 
     public void InstallUpdate()

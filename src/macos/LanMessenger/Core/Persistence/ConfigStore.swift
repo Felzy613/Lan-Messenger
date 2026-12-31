@@ -126,6 +126,10 @@ struct AppConfig: Codable {
     // case rather than a config migration, and so an unrecognised value can fail
     // closed — see RemoteDesktopMode.parse.
     var remoteDesktopMode: RemoteDesktopMode = .off
+    // Set while the offer to take over the Python app's identity and history is
+    // waiting for an answer, so quitting with the question open does not lose
+    // it. Only written when true; older versions ignore it.
+    var pythonImportPending: Bool?
 
     enum CodingKeys: String, CodingKey {
         case username, contacts
@@ -143,6 +147,7 @@ struct AppConfig: Codable {
         case relayWorkerURL = "relay_worker_url"
         case screenshotDir = "screenshot_dir"
         case remoteDesktopMode = "remote_desktop_mode"
+        case pythonImportPending = "python_import_pending"
     }
 
     init() {}
@@ -170,6 +175,27 @@ struct AppConfig: Codable {
         // rest of the config with it.
         remoteDesktopMode = RemoteDesktopMode.parse(
             try? c.decodeIfPresent(String.self, forKey: .remoteDesktopMode))
+        pythonImportPending = try? c.decodeIfPresent(Bool.self, forKey: .pythonImportPending)
+    }
+
+    /// Decodes a config file, leaving out only what cannot be read. One bad
+    /// contact or queued message used to fail the decode, and with it went every
+    /// contact and the whole outbox. Throws when the file is not a JSON object.
+    static func decode(_ data: Data) throws -> SafeFile.Decoded<AppConfig> {
+        let failure: Error
+        do { return (try JSONDecoder().decode(AppConfig.self, from: data), true) } catch { failure = error }
+
+        guard var fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw failure }
+        func reads(_ key: String, _ value: Any) -> Bool {
+            guard let one = try? JSONSerialization.data(withJSONObject: [key: value]) else { return false }
+            return (try? JSONDecoder().decode(AppConfig.self, from: one)) != nil
+        }
+        for (key, value) in fields where !reads(key, value) {
+            NetLogger.warn("Storage", "config.json: part of \"\(key)\" could not be read")
+            fields[key] = (value as? [Any])?.filter { reads(key, [$0]) }
+        }
+        let rest = try JSONSerialization.data(withJSONObject: fields)
+        return (try JSONDecoder().decode(AppConfig.self, from: rest), false)
     }
 }
 
@@ -181,26 +207,41 @@ final class ConfigStore {
 
     private let configDir: URL
     private let configURL: URL
+    private let file: SafeFile
 
     // Python app's config for migration detection
-    private let pythonConfigURL: URL = {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".lan_messenger/config.json")
-    }()
+    private let pythonConfigURL: URL
 
     var config: AppConfig = AppConfig()
 
-    private init() {
+    /// Why config.json could not be opened, or nil. While it is set nothing is
+    /// saved, because what is in memory is not what the user had.
+    private(set) var loadFailure: String?
+
+    /// There was no config when this launch began. Asked once, at load: the
+    /// first save creates the file, so looking later always says "no".
+    private(set) var isFirstRun = false
+
+    private convenience init() {
         // No test saves config today, but every queued message or contact
         // change does, and a test that reached one would put its pending
         // message in the real outbox. See TestIsolation.
         if TestIsolation.isActive {
-            configDir = TestIsolation.scratchURL("config")
+            self.init(directory: TestIsolation.scratchURL("config"),
+                      pythonDirectory: TestIsolation.scratchURL("python"))
         } else {
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            configDir = appSupport.appendingPathComponent("LanMessenger")
+            self.init(directory: appSupport.appendingPathComponent("LanMessenger"),
+                      pythonDirectory: FileManager.default.homeDirectoryForCurrentUser
+                          .appendingPathComponent(".lan_messenger"))
         }
+    }
+
+    init(directory: URL, pythonDirectory: URL, retryDelays: [TimeInterval] = [0.1, 0.4, 1.0]) {
+        configDir = directory
         configURL = configDir.appendingPathComponent("config.json")
+        pythonConfigURL = pythonDirectory.appendingPathComponent("config.json")
+        file = SafeFile(url: configURL, retryDelays: retryDelays)
         try? FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
         load()
     }
@@ -214,6 +255,8 @@ final class ConfigStore {
         return URL(fileURLWithPath: config.inboxDir)
     }
 
+    var configFileURL: URL { configURL }
+
     var historyFileURL: URL {
         configDir.appendingPathComponent("history.enc")
     }
@@ -226,34 +269,75 @@ final class ConfigStore {
 
     // MARK: - Persistence
 
+    /// Safe to call again after a failure.
     func load() {
-        guard let data = try? Data(contentsOf: configURL),
-              let decoded = try? JSONDecoder().decode(AppConfig.self, from: data) else {
-            return
+        loadFailure = nil
+        isFirstRun = false
+        switch file.load(AppConfig.decode) {
+        case .missing:
+            isFirstRun = true
+        case .loaded(let value):
+            config = value
+        case .partial(let value, let kept):
+            config = value
+            save()
+            StartupNotices.add("Some of your settings, contacts or unsent messages could not be read and were left out. "
+                + "The original file was kept as \(kept.path).")
+        case .restored(let value, let kept):
+            config = value
+            StartupNotices.add("Your settings and contacts file was missing or damaged, so the last good copy was restored. "
+                + "The most recent change may be missing."
+                + (kept.map { " The damaged file was kept as \($0.path)." } ?? ""))
+        case .lost(let kept):
+            StartupNotices.add("Your settings and contacts file is damaged and had no usable backup, so LAN Messenger "
+                + "started with empty settings. The damaged file was kept as \(kept.path).")
+        case .blocked(let reason):
+            loadFailure = reason
         }
-        config = decoded
     }
 
     func save() {
-        guard let data = try? JSONEncoder().encode(config) else { return }
-        try? data.write(to: configURL, options: .atomic)
+        guard loadFailure == nil else {
+            NetLogger.error("Storage", "config.json not saved: it was never loaded")
+            return
+        }
+        do {
+            file.write(try JSONEncoder().encode(config))
+        } catch {
+            NetLogger.error("Storage", "config.json could not be encoded: \(error)")
+        }
     }
 
     // MARK: - Migration from Python app
 
-    // Returns true if a Python config exists and no native config exists yet.
+    // Returns true if a Python config exists and no native config existed when
+    // this launch began.
     var needsMigration: Bool {
-        !FileManager.default.fileExists(atPath: configURL.path) &&
-        FileManager.default.fileExists(atPath: pythonConfigURL.path)
+        isFirstRun && FileManager.default.fileExists(atPath: pythonConfigURL.path)
     }
 
-    // Import everything except private_key_b64 from the Python config.
-    // Returns the raw private key bytes so the caller can offer the user
-    // a choice of importing vs generating fresh.
-    func importPythonConfig() -> Data? {
+    var pythonHistoryURL: URL {
+        pythonConfigURL.deletingLastPathComponent().appendingPathComponent("history.enc")
+    }
+
+    // The Python app's raw private key bytes, or nil when it has none.
+    func pythonPrivateKey() -> Data? {
+        guard let data = try? Data(contentsOf: pythonConfigURL),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let keyB64 = json["private_key_b64"] as? String else { return nil }
+        return Data(base64Encoded: keyB64)
+    }
+
+    // Import everything except the private key and history from the Python
+    // config. Those two belong together, one opens the other, and the user is
+    // asked about them: `pythonImportPending` holds the question open.
+    func importPythonConfig() {
+        isFirstRun = false
         guard let data = try? Data(contentsOf: pythonConfigURL),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
+            StartupNotices.add("Settings from the older LAN Messenger app were found but could not be read, "
+                + "so nothing was imported. They are still at \(pythonConfigURL.path).")
+            return
         }
 
         if let name = json["username"] as? String { config.username = name }
@@ -264,26 +348,23 @@ final class ConfigStore {
             config.hiddenConversations = raw
         }
 
-        if let contacts = json["contacts"] as? [[String: String]] {
+        // Field by field: casting to [[String: String]] dropped every contact
+        // when a single one had a null or a number in it.
+        if let contacts = json["contacts"] as? [[String: Any]] {
             config.contacts = contacts.compactMap { dict in
-                guard let key = dict["public_key_b64"], let name = dict["username"] else { return nil }
-                return ContactConfig(publicKeyB64: key, username: name, lastIP: dict["last_ip"] ?? "")
+                guard let key = dict["public_key_b64"] as? String,
+                      let name = dict["username"] as? String else { return nil }
+                return ContactConfig(publicKeyB64: key, username: name, lastIP: dict["last_ip"] as? String ?? "")
             }
         }
 
+        config.pythonImportPending = pythonPrivateKey() != nil ? true : nil
         save()
+    }
 
-        // Also copy history.enc if it exists alongside the Python config
-        let pythonHistoryURL = pythonConfigURL.deletingLastPathComponent().appendingPathComponent("history.enc")
-        if FileManager.default.fileExists(atPath: pythonHistoryURL.path),
-           !FileManager.default.fileExists(atPath: historyFileURL.path) {
-            try? FileManager.default.copyItem(at: pythonHistoryURL, to: historyFileURL)
-        }
-
-        // Return raw private key bytes if present (caller decides what to do with it)
-        if let keyB64 = json["private_key_b64"] as? String {
-            return Data(base64Encoded: keyB64)
-        }
-        return nil
+    /// The question about the Python app's identity has been answered.
+    func finishPythonImport() {
+        config.pythonImportPending = nil
+        save()
     }
 }

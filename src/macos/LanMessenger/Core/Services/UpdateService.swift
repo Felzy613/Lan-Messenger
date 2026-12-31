@@ -6,7 +6,7 @@ struct UpdateInfo: Equatable {
     let version: String
     let notes: String
     let downloadURL: URL
-    let sha256URL: URL?     // nil for releases that pre-date SHA256 sidecars
+    let sha256URL: URL?     // nil when the feed did not list the sidecar
     let expectedSize: Int64
 }
 
@@ -19,6 +19,8 @@ enum UpdateCheckResult {
 enum UpdateError: LocalizedError {
     case noAsset
     case downloadFailed(String)
+    case checksumMissing
+    case checksumUnavailable(String)
     case sha256Mismatch
     case verifyFailed
     case installFailed(String)
@@ -28,6 +30,10 @@ enum UpdateError: LocalizedError {
         switch self {
         case .noAsset:               return "No macOS download was published for this release."
         case .downloadFailed(let m): return "Download failed: \(m)"
+        case .checksumMissing:
+            return "Not installed: no checksum was published for this version, so the download can’t be checked."
+        case .checksumUnavailable(let m):
+            return "Not installed: the checksum for this version could not be downloaded (\(m)). Try again later."
         case .sha256Mismatch:        return "Download integrity check failed — file may be corrupt."
         case .verifyFailed:          return "Downloaded update failed verification."
         case .installFailed(let m):  return "Install failed: \(m)"
@@ -37,14 +43,21 @@ enum UpdateError: LocalizedError {
 }
 
 // Fetches updates from the project's GitHub Releases page, picks the macOS asset,
-// downloads it, verifies SHA256 (when a sidecar is present), and swaps the running
-// app bundle via a detached helper script so the relaunch completes after we exit.
+// downloads it, verifies its SHA256, and swaps the running app bundle via a
+// detached helper script so the relaunch completes after we exit.
+//
+// Everything that can go wrong is made to go wrong while this version is still
+// running: the new bundle is downloaded, checked, extracted, verified and copied
+// next to the installed one first. What is left for after the quit is two
+// renames, and the helper undoes those and relaunches this version if either
+// fails.
 //
 // Layout assumptions (matching .github/workflows/release.yml):
 //   - Combined tag:      release-winX.Y.Z-macA.B.C   ← preferred
 //   - Per-platform tag:  macos-vX.Y.Z                ← fallback
 //   - Asset filename:    LanMessenger-macOS-X.Y.Z.zip (top-level: LanMessenger.app)
-//   - Sidecar filename:  LanMessenger-macOS-X.Y.Z.zip.sha256  (hex SHA256, optional)
+//   - Sidecar filename:  LanMessenger-macOS-X.Y.Z.zip.sha256  (hex SHA256, required;
+//                        always on the per-platform release)
 final class UpdateService {
 
     static let shared = UpdateService()
@@ -94,7 +107,7 @@ final class UpdateService {
             }
             guard let (info, latestVer) = pickLatestMac(releases: releases) else {
                 log("No macOS release found")
-                return .upToDate
+                return .error("No macOS version was found in the release feed")
             }
             if Self.compareVersions(latestVer, Self.appVersion) > 0 {
                 log("Update available: \(latestVer) (we're on \(Self.appVersion))")
@@ -119,22 +132,24 @@ final class UpdateService {
         guard claimed else { throw UpdateError.alreadyRunning }
         defer { lock.withLock { inFlight = false } }
 
-        let stagingDir = ConfigStore.shared.updateStagingDirectory
-        try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-        let zipURL = stagingDir.appendingPathComponent("update-\(info.version).zip")
-        try? FileManager.default.removeItem(at: zipURL)
+        let installedApp = Bundle.main.bundleURL
+        try Self.checkReplaceable(installedApp)
 
-        // Step 1: fetch the expected SHA256 (if sidecar was published)
-        var expectedSHA256: String? = nil
-        if let sha256URL = info.sha256URL {
-            log("Fetching SHA256 sidecar: \(sha256URL.absoluteString)")
-            expectedSHA256 = await fetchSHA256Sidecar(url: sha256URL)
-            if expectedSHA256 != nil {
-                log("Expected SHA256: \(expectedSHA256!)")
-            } else {
-                log("SHA256 sidecar unavailable — integrity check will use size only")
-            }
+        // Step 1: the checksum, before anything large is downloaded for nothing.
+        let expected = try await Self.expectedSHA256(from: Self.sidecarCandidates(for: info)) { [self] url in
+            log("Fetching SHA256 sidecar: \(url.absoluteString)")
+            var request = URLRequest(url: url, timeoutInterval: 10)
+            request.setValue("LanMessenger-macOS/\(Self.appVersion)", forHTTPHeaderField: "User-Agent")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            return (data, (response as? HTTPURLResponse)?.statusCode ?? -1)
         }
+        log("Expected SHA256: \(expected)")
+
+        // Whatever an earlier update left here is of no use to this one.
+        let stagingDir = ConfigStore.shared.updateStagingDirectory
+        try? FileManager.default.removeItem(at: stagingDir)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        let zipURL = stagingDir.appendingPathComponent("update-\(info.version).zip")
 
         // Step 2: download the zip
         log("Downloading \(info.downloadURL.absoluteString) → \(zipURL.path)")
@@ -143,61 +158,64 @@ final class UpdateService {
         })
 
         // Step 3: verify
-        let actualSize = (try? FileManager.default.attributesOfItem(atPath: zipURL.path)[.size] as? Int64) ?? 0
-        guard actualSize > 256 * 1024 else {
-            log("Downloaded file suspiciously small: \(actualSize) bytes")
-            throw UpdateError.verifyFailed
+        let actual = try sha256HexOf(url: zipURL)
+        log("Actual SHA256:   \(actual)")
+        guard actual == expected else {
+            log("SHA256 mismatch — refusing to install")
+            throw UpdateError.sha256Mismatch
         }
-        if info.expectedSize > 0, abs(actualSize - info.expectedSize) > 64 * 1024 {
-            log("Size mismatch: expected \(info.expectedSize), got \(actualSize)")
-            throw UpdateError.verifyFailed
-        }
-
-        if let expected = expectedSHA256 {
-            log("Verifying SHA256…")
-            let actual = try sha256HexOf(url: zipURL)
-            log("Actual SHA256:   \(actual)")
-            guard actual == expected else {
-                log("SHA256 mismatch — refusing to install")
-                throw UpdateError.sha256Mismatch
-            }
-            log("SHA256 verified ✓")
-        }
+        log("SHA256 verified ✓")
         onProgress(0.92)
 
-        // Step 4: extract
+        // Step 4: extract. ditto rather than unzip: it is what packed the
+        // archive, and it restores everything the signature covers.
         let extractDir = stagingDir.appendingPathComponent("extract-\(info.version)")
-        try? FileManager.default.removeItem(at: extractDir)
-        try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
         log("Extracting → \(extractDir.path)")
-        try await runUnzip(zipURL: zipURL, into: extractDir)
-        onProgress(0.97)
-
+        try await run("/usr/bin/ditto", ["-x", "-k", zipURL.path, extractDir.path])
         guard let newApp = locateAppBundle(in: extractDir) else {
             log("No .app bundle found inside zip")
             throw UpdateError.verifyFailed
         }
-        log("New app bundle: \(newApp.path)")
 
-        // Step 5: write and launch the apply helper
-        let runningBundle = Bundle.main.bundleURL
-        let pid = ProcessInfo.processInfo.processIdentifier
+        // Step 5: copy it next to the installed app, so that the swap is a
+        // rename on one volume, and check the copy that will be renamed.
+        let staged = Self.stagedURL(for: installedApp)
+        try? FileManager.default.removeItem(at: staged)
+        var handedOver = false
+        defer { if !handedOver { try? FileManager.default.removeItem(at: staged) } }
+        log("Copying → \(staged.path)")
+        try await run("/usr/bin/ditto", [newApp.path, staged.path])
+        _ = try? await run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", staged.path])
+        do {
+            try await run("/usr/bin/codesign", ["--verify", "--no-strict", staged.path])
+        } catch {
+            log("codesign verify failed — refusing to install")
+            throw UpdateError.verifyFailed
+        }
+        let plist = NSDictionary(contentsOf: staged.appendingPathComponent("Contents/Info.plist"))
+        guard let newVersion = plist?["CFBundleShortVersionString"] as? String,
+              plist?["CFBundleIdentifier"] as? String == Bundle.main.bundleIdentifier else {
+            log("The new bundle is not this app")
+            throw UpdateError.verifyFailed
+        }
+        onProgress(0.97)
+
+        // Step 6: launch the helper that swaps the two once we are gone.
         let scriptURL = stagingDir.appendingPathComponent("apply-\(info.version).sh")
-        try writeApplyScript(
-            scriptURL: scriptURL,
-            pid: pid,
-            newApp: newApp,
-            installedApp: runningBundle,
-            logFile: logFileURL
-        )
+        try Self.applyScript.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try JSONEncoder().encode(PendingUpdate(from: Self.appVersion, to: newVersion))
+            .write(to: stagingDir.appendingPathComponent(Self.pendingFileName), options: .atomic)
 
+        let pid = ProcessInfo.processInfo.processIdentifier
         log("Spawning apply helper \(scriptURL.path) (pid=\(pid))")
         let task = Process()
         task.launchPath = "/bin/bash"
-        task.arguments = [scriptURL.path]
+        task.arguments = [scriptURL.path, "\(pid)", staged.path, installedApp.path, logFileURL.path,
+                          stagingDir.appendingPathComponent(Self.failureFileName).path]
         task.standardOutput = FileHandle.nullDevice
         task.standardError  = FileHandle.nullDevice
         try task.run()
+        handedOver = true
 
         onProgress(1.0)
         // Quit ourselves so the helper can move the new bundle into place.
@@ -214,6 +232,8 @@ final class UpdateService {
         }
         let logPath = self.logFileURL.path
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            // applicationWillTerminate, which normally does this, never ran.
+            HistoryStore.shared.flush(timeout: 3)
             let line = "[UpdateService \(ISO8601DateFormatter().string(from: Date()))] " +
                 "graceful terminate did not exit — hard-exiting (exit 0)\n"
             if let data = line.data(using: .utf8),
@@ -224,6 +244,111 @@ final class UpdateService {
             }
             exit(0)
         }
+    }
+
+    // MARK: - Before and after the swap
+
+    /// Refuses, while this version is still running, to start an update whose
+    /// last step cannot work.
+    static func checkReplaceable(_ app: URL) throws {
+        guard app.pathExtension == "app" else {
+            throw UpdateError.installFailed("this copy of LAN Messenger is not an installed app.")
+        }
+        guard !app.path.contains("/AppTranslocation/") else {
+            throw UpdateError.installFailed("move LAN Messenger to the Applications folder, reopen it, and try again.")
+        }
+        let folder = app.deletingLastPathComponent()
+        guard FileManager.default.isWritableFile(atPath: folder.path) else {
+            throw UpdateError.installFailed("you don’t have permission to change \(folder.path). "
+                + "Ask an administrator to install the new version.")
+        }
+    }
+
+    /// Hidden, and without the .app ending, so that nothing lists it as a
+    /// second copy of the app while it waits.
+    static func stagedURL(for app: URL) -> URL {
+        app.deletingLastPathComponent()
+            .appendingPathComponent(".\(app.deletingPathExtension().lastPathComponent).update")
+    }
+
+    struct PendingUpdate: Codable {
+        let from: String
+        let to: String
+    }
+    static let pendingFileName = "pending.json"
+    static let failureFileName = "failure.txt"
+
+    /// What to tell the user about the update this launch follows: nil when
+    /// there was none or it worked. Clears the staging folder either way.
+    func finishPreviousUpdate() -> String? {
+        Self.finishPreviousUpdate(in: ConfigStore.shared.updateStagingDirectory, running: Self.appVersion)
+    }
+
+    static func finishPreviousUpdate(in stagingDir: URL, running version: String) -> String? {
+        guard let data = try? Data(contentsOf: stagingDir.appendingPathComponent(pendingFileName)),
+              let pending = try? JSONDecoder().decode(PendingUpdate.self, from: data) else { return nil }
+        let reason = (try? String(contentsOf: stagingDir.appendingPathComponent(failureFileName), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        try? FileManager.default.removeItem(at: stagingDir)
+        guard compareVersions(version, pending.to) < 0 else {
+            NetLogger.update(event: "log", reason: "Updated \(pending.from) → \(version)")
+            return nil
+        }
+        let message = "The update to version \(pending.to) was not installed"
+            + (reason.map { ": \($0)" } ?? "") + ". You still have version \(version)."
+        NetLogger.update(event: "log", reason: message)
+        return message
+    }
+
+    // MARK: - Checksum
+
+    /// Where the sidecar for `info` can be. A combined release carries only the
+    /// installers, so after the one the feed listed comes the address it always
+    /// has on the per-platform release.
+    static func sidecarCandidates(for info: UpdateInfo) -> [URL] {
+        let perPlatform = info.downloadURL
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("macos-v\(info.version)")
+            .appendingPathComponent(info.downloadURL.lastPathComponent + ".sha256")
+        return [info.sha256URL, perPlatform].compactMap { $0 }
+            .reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+    }
+
+    /// The hex SHA256 the download has to match. Throws rather than returning
+    /// nothing: installing with only a size check is what this replaced.
+    static func expectedSHA256(
+        from candidates: [URL],
+        retryDelays: [TimeInterval] = [1, 3],
+        fetch: (URL) async throws -> (Data, Int)
+    ) async throws -> String {
+        var problem: String?
+        for url in candidates {
+            for delay in [0] + retryDelays {
+                if delay > 0 { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+                do {
+                    let (data, status) = try await fetch(url)
+                    if status == 200 {
+                        if let hex = parseSidecar(data) { return hex }
+                        problem = "it is not a checksum file"
+                        break
+                    }
+                    if status == 404 { break }
+                    problem = "HTTP \(status)"
+                } catch {
+                    problem = error.localizedDescription
+                }
+            }
+        }
+        if let problem { throw UpdateError.checksumUnavailable(problem) }
+        throw UpdateError.checksumMissing
+    }
+
+    /// "<hex>  <filename>" (sha256sum format) or just "<hex>".
+    static func parseSidecar(_ data: Data) -> String? {
+        String(decoding: data, as: UTF8.self)
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .first { $0.count == 64 && $0.allSatisfy(\.isHexDigit) }?
+            .lowercased()
     }
 
     // MARK: - Release picker
@@ -416,18 +541,6 @@ final class UpdateService {
         return 0
     }
 
-    // Downloads a small text sidecar containing the hex SHA256 of the release asset.
-    private func fetchSHA256Sidecar(url: URL) async -> String? {
-        var request = URLRequest(url: url, timeoutInterval: 10)
-        request.setValue("LanMessenger-macOS/\(Self.appVersion)", forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await URLSession.shared.data(for: request),
-              let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let text = String(data: data, encoding: .utf8) else { return nil }
-        // The sidecar is "<hex>  <filename>\n" (sha256sum format) or just "<hex>\n".
-        let hex = text.components(separatedBy: .whitespaces).first { $0.count == 64 } ?? ""
-        return hex.isEmpty ? nil : hex.lowercased()
-    }
-
     // Compute the lowercase hex SHA256 of a local file.
     private func sha256HexOf(url: URL) throws -> String {
         var hasher = SHA256()
@@ -481,17 +594,19 @@ final class UpdateService {
         onProgress(1.0)
     }
 
-    private func runUnzip(zipURL: URL, into directory: URL) async throws {
+    private func run(_ tool: String, _ arguments: [String]) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let task = Process()
-            task.launchPath = "/usr/bin/unzip"
-            task.arguments = ["-q", "-o", zipURL.path, "-d", directory.path]
+            task.launchPath = tool
+            task.arguments = arguments
+            task.standardOutput = FileHandle.nullDevice
+            task.standardError  = FileHandle.nullDevice
             task.terminationHandler = { proc in
                 if proc.terminationStatus == 0 {
                     cont.resume()
                 } else {
                     cont.resume(throwing: UpdateError.installFailed(
-                        "unzip exited with \(proc.terminationStatus)"))
+                        "\((tool as NSString).lastPathComponent) exited with \(proc.terminationStatus)"))
                 }
             }
             do { try task.run() } catch { cont.resume(throwing: error) }
@@ -510,39 +625,55 @@ final class UpdateService {
         return nil
     }
 
-    private func writeApplyScript(
-        scriptURL: URL, pid: Int32,
-        newApp: URL, installedApp: URL, logFile: URL
-    ) throws {
-        // Self-cleaning bash script: waits for the parent process to exit, backs up
-        // the running bundle, installs the new one with ditto (preserves all macOS
-        // metadata and code-signing data), relaunches, and rolls back on failure.
-        let script = """
+    /// Waits for the old version to quit, renames the staged bundle into its
+    /// place and opens it. Every other way out puts the old version back, opens
+    /// that, and leaves the reason in the failure file for it to show.
+    ///
+    /// Arguments: pid, staged bundle, installed bundle, log, failure file, and
+    /// the command that opens an app (tests pass their own).
+    static let applyScript = #"""
         #!/bin/bash
         set -u
 
-        LOG="\(logFile.path)"
-        NEW_APP="\(newApp.path)"
-        DST="\(installedApp.path)"
+        PID="$1"
+        NEW_APP="$2"
+        DST="$3"
+        LOG="$4"
+        FAILURE="$5"
+        OPEN="${6:-/usr/bin/open}"
         BACKUP="${DST}.backup.$$"
 
         log() { echo "[apply $$ $(date -u +%FT%TZ)] $*" >> "$LOG" 2>/dev/null || true; }
 
-        log "waiting for pid \(pid) to exit"
+        fail() {
+            log "ERROR: $1"
+            echo "$1" > "$FAILURE"
+            if [ -d "$BACKUP" ]; then
+                log "putting the previous version back"
+                [ -e "$DST" ] && rm -rf "$DST"
+                mv "$BACKUP" "$DST" || log "ERROR: it is still at $BACKUP"
+            fi
+            rm -rf "$NEW_APP"
+            log "relaunching the previous version"
+            "$OPEN" "$DST" || log "WARN: open failed"
+            exit 1
+        }
+
+        log "waiting for pid $PID to exit"
         # Swift caller asks AppKit to terminate immediately and then exit(0)s
         # after 2 s, so 10 s here is comfortably more than the happy path while
         # still being short enough that a stuck app doesn't make the user wait.
         for i in $(seq 1 20); do
-            if ! kill -0 \(pid) 2>/dev/null; then break; fi
+            if ! kill -0 "$PID" 2>/dev/null; then break; fi
             sleep 0.5
         done
-        if kill -0 \(pid) 2>/dev/null; then
-            log "process \(pid) still running after 10s — sending SIGTERM"
-            kill -TERM \(pid) 2>/dev/null || true
+        if kill -0 "$PID" 2>/dev/null; then
+            log "process $PID still running after 10s — sending SIGTERM"
+            kill -TERM "$PID" 2>/dev/null || true
             sleep 2
-            if kill -0 \(pid) 2>/dev/null; then
-                log "process \(pid) still alive — sending SIGKILL"
-                kill -9 \(pid) 2>/dev/null || true
+            if kill -0 "$PID" 2>/dev/null; then
+                log "process $PID still alive — sending SIGKILL"
+                kill -9 "$PID" 2>/dev/null || true
                 sleep 1
             fi
         fi
@@ -566,46 +697,40 @@ final class UpdateService {
             sleep 0.5
         fi
 
-        if [ ! -d "$NEW_APP" ]; then
-            log "ERROR: new app bundle missing at $NEW_APP"
-            exit 2
-        fi
+        [ -d "$NEW_APP" ] || fail "the new version is missing"
 
         if [ -d "$DST" ]; then
-            log "backing up current app to: $BACKUP"
-            mv "$DST" "$BACKUP" || { log "ERROR: backup move failed"; exit 3; }
+            log "moving the current app to: $BACKUP"
+            mv "$DST" "$BACKUP" || fail "the current version could not be moved aside"
         fi
 
-        log "installing new bundle via ditto: $NEW_APP → $DST"
-        if ! /usr/bin/ditto "$NEW_APP" "$DST"; then
-            log "ERROR: ditto failed — rolling back"
-            [ -d "$BACKUP" ] && mv "$BACKUP" "$DST"
-            exit 4
-        fi
-
-        /usr/bin/xattr -dr com.apple.quarantine "$DST" 2>/dev/null || true
+        log "moving the new version into place: $NEW_APP → $DST"
+        mv "$NEW_APP" "$DST" || fail "the new version could not be put in place"
 
         if /usr/bin/codesign --verify --no-strict "$DST" >> "$LOG" 2>&1; then
             log "codesign verify ok"
         else
-            log "codesign verify failed (continuing anyway)"
+            fail "the new version did not pass its signature check"
         fi
 
         # Re-register with Launch Services so Spotlight/Finder/Dock pick up
         # the new bundle metadata (icon, version, capabilities) without
-        # waiting for the periodic Launch Services rebuild.
-        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
-            -f -R "$DST" >/dev/null 2>&1 || true
+        # waiting for the periodic Launch Services rebuild. Not for a test's
+        # stand-in app, which has no business in that database.
+        if [ $# -lt 6 ]; then
+            /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+                -f -R "$DST" >/dev/null 2>&1 || true
+        fi
 
+        # open answers with an error when macOS will not run the app at all, but
+        # sometimes also for a moment after a swap, so one refusal is not final.
         log "relaunching $DST"
-        /usr/bin/open "$DST" || log "WARN: open failed"
+        "$OPEN" "$DST" || { sleep 1; "$OPEN" "$DST"; } || { sleep 2; "$OPEN" "$DST"; } \
+            || fail "macOS could not open the new version"
 
-        [ -d "$BACKUP" ] && rm -rf "$BACKUP" 2>/dev/null || true
+        rm -rf "$BACKUP"
         log "done"
-        """
-        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
-    }
+        """#
 
     private func log(_ message: String) {
         // Route through NetLogger's `update` channel rather than writing the

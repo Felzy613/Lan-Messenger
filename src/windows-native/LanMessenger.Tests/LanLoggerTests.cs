@@ -274,7 +274,7 @@ public sealed class LanLoggerTests
     [TestMethod]
     public async Task UpdateServiceLogsThroughTheUpdateChannel()
     {
-        Assert.IsNull(await UpdateService.Shared.CheckAsync(""));
+        Assert.IsNull((await UpdateService.Shared.CheckAsync("")).Available);
 
         var body = File.ReadAllText(LanLogger._TestLogPathFor(LanLogger.LogChannel.Update));
         StringAssert.StartsWith(body, "# Session ",

@@ -36,6 +36,8 @@ final class LanMessengerAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         DockPolicyGuard.shared.start()
         WindowController.showMainWindow()
+        // After the window, which is what the notices are about.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { StartupNotices.present() }
     }
 
     // Don't quit when the last window closes — we live in the menu bar.
@@ -49,6 +51,8 @@ final class LanMessengerAppDelegate: NSObject, NSApplicationDelegate {
     // is a non-blocking UDP sendto handed to the kernel.
     func applicationWillTerminate(_ notification: Notification) {
         AppModel.shared?.sendGoodbyeOnTerminate()
+        // History is written in the background; the process ends with this call.
+        HistoryStore.shared.flush(timeout: 3)
         NetLogger.ui(event: "app_terminate")
         CrashReporter.noteCleanShutdown()
     }
@@ -166,6 +170,12 @@ struct LanMessengerApp: App {
 
     @NSApplicationDelegateAdaptor(LanMessengerAppDelegate.self) var appDelegate
     @StateObject private var appModel = AppModel()
+
+    // `appModel` is not built until SwiftUI asks for the scenes, so this runs
+    // before it loads anything or opens a port.
+    init() {
+        StartupCheck.run()
+    }
 
     var body: some Scene {
         Window("LAN Messenger", id: "main") {
