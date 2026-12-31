@@ -1,3 +1,5 @@
+using LanMessenger.Core.Protocol;
+
 namespace LanMessenger.Core.Persistence;
 
 /// <summary>
@@ -29,7 +31,7 @@ public static class FileFailure
 /// </summary>
 public static class FileBubbles
 {
-    public const string Marker = "__FILE__:";
+    public const string Marker = MessageBody.FileMarker;
 
     /// <summary>
     /// Moves an outgoing file's bubble to <paramref name="status"/>.
