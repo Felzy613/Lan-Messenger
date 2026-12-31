@@ -298,6 +298,9 @@ Coverage:
 - `PresenceEvaluatorTests`: LAN presence state-machine transitions.
 - `MessageEditTests` / `RelayControlTests`: edit and delete rules, the
   `requireIncoming` security gate, and the relay control envelope.
+- `MessageDeliveryTests`: a message is never lost, brought back, or shown with a
+  status it does not have. A fake transport and a fake relay stand in for the
+  network, so nothing leaves the machine.
 - `DiscoveryServiceQueueTests`: the discovery threading invariant — the blocking
   receive loop must not starve the beacon timer, the socket rebuild, or the
   health summary.
@@ -354,6 +357,18 @@ macOS and passes on Windows**, because `SanitizeFilename` uses
 `Path.DirectorySeparatorChar`. On Windows it should pass; if it does not, that
 is a real regression.
 
+### Relay Worker Tests
+
+```bash
+cd scripts/relay-worker
+npm test            # Node 22.18 or later, no install, network or login needed
+npm run typecheck   # needs npm install
+```
+
+The tests run the Worker's real code against an in-memory KV that imitates the
+delays of the real one. They are not part of CI, and the Worker is deployed by
+hand, separately from the apps.
+
 ### Test Vectors
 
 These fixtures are carried in **both** test directories, and must stay
@@ -391,6 +406,7 @@ validation checklist calls this out because updating one is the natural mistake.
 | C#/WinUI code | MSBuild restore/build and MSTest on Windows |
 | Windows packaging | MSBuild publish, Inno Setup, smoke test |
 | Protocol/crypto/framing | Both platform tests and protocol docs |
+| Relay Worker | `npm test` and `npm run typecheck` in `scripts/relay-worker`; it must keep working with released apps |
 | Remote desktop | Both platform tests, both copies of every shared fixture, and `docs/REMOTE_DESKTOP.md` if status changed |
 | Discovery/networking | Platform test where possible plus runtime LAN test |
 | Updates/release | Workflow review, updater docs, artifact naming/sidecar check |

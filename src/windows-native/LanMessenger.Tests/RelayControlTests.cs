@@ -1,3 +1,4 @@
+using LanMessenger.Core.Protocol;
 using LanMessenger.Core.Services;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -113,17 +114,17 @@ public class RelayControlTests
         var a = RelayControlEnvelope.NewRecordId();
         var b = RelayControlEnvelope.NewRecordId();
         Assert.AreNotEqual(a, b);
-        Assert.IsTrue(RelayControlEnvelope.IsMessageId(a), $"record id must be a valid message_id: {a}");
+        Assert.IsTrue(WireId.IsValid(a), $"record id must be a valid message_id: {a}");
         Assert.AreEqual(32, a.Length);
     }
 
     [TestMethod]
     public void IsMessageIdMatchesProtocolForm()
     {
-        Assert.IsTrue(RelayControlEnvelope.IsMessageId("a3f1b2c4d5e6f7a8b9c0d1e2f3a4b5c6"));
-        Assert.IsFalse(RelayControlEnvelope.IsMessageId("A3F1B2C4D5E6F7A8B9C0D1E2F3A4B5C6"), "must be lowercase");
-        Assert.IsFalse(RelayControlEnvelope.IsMessageId("a3f1b2c4-d5e6-f7a8-b9c0-d1e2f3a4b5c6"), "no dashes");
-        Assert.IsFalse(RelayControlEnvelope.IsMessageId("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), "must be hex");
-        Assert.IsFalse(RelayControlEnvelope.IsMessageId(null));
+        Assert.IsTrue(WireId.IsValid("a3f1b2c4d5e6f7a8b9c0d1e2f3a4b5c6"));
+        Assert.IsFalse(WireId.IsValid("A3F1B2C4D5E6F7A8B9C0D1E2F3A4B5C6"), "must be lowercase");
+        Assert.IsFalse(WireId.IsValid("a3f1b2c4-d5e6-f7a8-b9c0-d1e2f3a4b5c6"), "no dashes");
+        Assert.IsFalse(WireId.IsValid("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), "must be hex");
+        Assert.IsFalse(WireId.IsValid(null));
     }
 }

@@ -55,30 +55,66 @@ final class MessagingService {
         return key
     }
     // Fired once the cloud relay Worker confirms an outgoing message was
-    // actually stored — not when the upload is merely attempted. Lets the UI
-    // show the "via relay" badge promptly instead of only after the
-    // recipient later retrieves the message (which is what a full history
-    // reload previously depended on).
-    var onDeliveryPathUpdate: ((String) -> Void)?                  // messageId
+    // actually stored — not when the upload is merely attempted — and with
+    // false when that copy has expired. Lets the UI show the "via relay" badge
+    // promptly instead of only after a full history reload.
+    var onDeliveryPathUpdate: ((_ messageId: String, _ onRelay: Bool) -> Void)?
 
-    private let tcpPort = 54232
+    /// How a peer can be reached at this moment.
+    struct PeerRoute {
+        /// Its live LAN address, or "" when it is not on the LAN.
+        var address: String
+        /// Its relay mailbox, when known.
+        var relayIdHash: String?
+    }
+
+    /// Asked at every attempt and never remembered: an address belongs to a
+    /// device only for as long as DHCP says so.
+    var route: (_ key: String) -> PeerRoute = { _ in PeerRoute(address: "", relayIdHash: nil) }
+
+    /// Writes one frame to an address and says whether it got there. `frame` is
+    /// asked for once the connection is open and not before: connecting can take
+    /// five seconds, and a message edited or deleted meanwhile must not go out
+    /// as it was.
+    typealias Transport = (_ ip: String, _ frame: @escaping @MainActor () -> Data?,
+                           _ done: @escaping @MainActor (Bool) -> Void) -> Void
+
+    // Replaced by tests.
+    var transport: Transport = MessagingService.tcpTransport
+    var relay: RelayMailbox = RelayClient.shared
+    /// A sender repeats typing=true at least every 6 s while somebody types.
+    var typingExpiry: TimeInterval = 10
+
+    private static let tcpPort = 54232
     private var typingSentAt: [String: Date] = [:]
     private var lastTypingState: [String: Bool] = [:]
+    private var typingExpiries: [String: Task<Void, Never>] = [:]
 
-    // Pending-queue delivery bookkeeping. deliverPending is invoked on every
-    // discovery heartbeat (~1.5 s), not just the offline→online transition, so
-    // a still-in-flight send must not be re-fired every cycle. The in-flight
-    // set prevents concurrent duplicate sends; the per-message attempt clock
-    // backs off retries against a persistently unreachable peer.
-    private var pendingInFlight: Set<String> = []
-    private var pendingLastTry: [String: Date] = [:]
+    // The outbox: `pendingMessages`, `pendingControls` and owed read receipts.
+    // One connection at a time per peer, in order. deliverPending is invoked on
+    // every discovery heartbeat (~1.5 s), so a peer whose last attempt failed is
+    // left alone for `pendingRetryInterval`.
+    private var lanBusy: Set<String> = []
+    private var lanRetryAt: [String: Date] = [:]
     private let pendingRetryInterval: TimeInterval = 10
 
-    // Cloud-relay outbox retry bookkeeping — kept separate from the local TCP
-    // retry state above so the two transports retry independently and never
-    // block each other.
-    private var relayOutboxInFlight: Set<String> = []
-    private var relayOutboxLastTry: [String: Date] = [:]
+    // Relay uploads, one at a time overall: the Worker before the current one
+    // lost messages that were posted to a mailbox at the same moment.
+    private var relayPumping = false
+    private var relayRetryAt: [String: Date] = [:]
+    private var relayFailures: [String: Int] = [:]
+    private var relayRetryEndpoint: String?
+
+    private var relayAcks: [(ref: RelayRecordRef, readable: Bool)] = []
+    private var relayAcking = false
+
+    /// How long the Worker keeps a record.
+    static let relayCopyLifetime: TimeInterval = TimeInterval(RelayClient.ttlSeconds)
+    /// How long an unconfirmed message goes on being re-posted, once per
+    /// expired copy. It stays queued for the LAN after that.
+    static let relayRepostWindow: TimeInterval = 30 * 86_400
+    /// Edits and deletes waiting for peers who may never come back.
+    static let maxPendingControls = 500
 
     private init() {}
 
@@ -97,98 +133,57 @@ final class MessagingService {
 
     // MARK: - Send text
 
-    func sendText(
-        _ text: String,
-        toPeerIP ip: String,
-        peerPublicKeyB64: String,
-        peerRelayIdHash: String? = nil,
-        replyTo: MessageEntry? = nil
-    ) {
+    /// Saves the message as pending, then sends it. In that order: it used to be
+    /// queued only after its first attempt had failed, so quitting while it said
+    /// "Sending" lost it for good.
+    func sendText(_ text: String, toPeer peer: String, replyTo: MessageEntry? = nil) {
         // Typed text can start with a marker too, and history cannot tell.
         let text = MessageBody.plain(text)
-        let messageId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let messageId = RelayControlEnvelope.newRecordId()
         let timestamp = Date().timeIntervalSince1970
-        let aad = Data(messageId.utf8)
+        // Nothing can ever be encrypted to such a key, so nothing is queued.
+        let usableKey = (try? SessionCrypto.symmetricKey(
+            myPrivate: KeyManager.shared.privateKey, theirPublicKeyB64: peer)) != nil
 
-        let replyPreview = replyTo.map { Self.replyPreviewText(for: $0) }
-        let replySender = replyTo?.sender
-
-        // Record in history immediately (outgoing)
+        // Record in history immediately (outgoing). Filed under the recipient's
+        // identity key — the same key it is about to be encrypted to — never
+        // under the address it happens to be sent to.
         let entry = MessageEntry(
             sender: ConfigStore.shared.config.username,
             text: text,
             incoming: false,
             timestamp: timestamp,
             messageId: messageId,
-            status: "Sending",
+            status: usableKey ? MessageStatus.sending : MessageStatus.failed,
             readReceiptSent: false,
             replyToMessageId: replyTo?.messageId,
-            replyToPreview: replyPreview,
-            replyToSender: replySender
+            replyToPreview: replyTo.map { Self.replyPreviewText(for: $0) },
+            replyToSender: replyTo?.sender
         )
-        // Filed under the recipient's identity key — the same key it is about
-        // to be encrypted to — never under the address it happens to be sent to.
-        let peer = peerPublicKeyB64
+
+        if usableKey {
+            var pending = PendingMessageConfig(
+                messageId: messageId,
+                peerPublicKeyB64: peer,
+                peerUsername: ConfigStore.shared.config.contacts
+                    .first { $0.publicKeyB64 == peer }?.username ?? "Unknown",
+                text: text,
+                timestamp: timestamp
+            )
+            if entry.replyToMessageId != nil {
+                pending.replyToMessageId = entry.replyToMessageId
+                pending.replyToPreview = entry.replyToPreview
+                pending.replyToSender = entry.replyToSender
+            }
+            ConfigStore.shared.config.pendingMessages.append(pending)
+            ConfigStore.shared.save()
+        }
+
         HistoryStore.shared.append(entry: entry, forPeer: peer)
         HistoryStore.shared.save()
         onMessageReceived?(peer, entry)
 
-        guard let (nonceB64, ctB64) = try? SessionCrypto.encryptForPeer(
-            myPrivate: KeyManager.shared.privateKey,
-            peerPublicKeyB64: peerPublicKeyB64,
-            plaintext: Data(text.utf8),
-            aad: aad
-        ) else {
-            updateStatus("Failed", forMessageId: messageId, peer: peer)
-            return
-        }
-
-        var packet: [String: Any] = [
-            "type": "text",
-            "message_id": messageId,
-            "timestamp": timestamp,
-            "sender": ConfigStore.shared.config.username,
-            "sender_public_key_b64": KeyManager.shared.publicKeyB64,
-            "port": tcpPort,
-            "nonce": nonceB64,
-            "ciphertext": ctB64,
-        ]
-        if let replyId = replyTo?.messageId {
-            packet["reply_to_message_id"] = replyId
-            if let preview = replyPreview { packet["reply_to_preview"] = preview }
-            if let s = replySender { packet["reply_to_sender"] = s }
-        }
-
-        // No live address means the peer is not on the LAN right now. Queue and
-        // relay straight away rather than dialling an address remembered from
-        // earlier: that address may belong to somebody else by now.
-        guard !ip.isEmpty else {
-            NetLogger.info("Send", "peer \(peer.prefix(8)) not on the LAN — queueing msgId=\(messageId) for relay/redelivery")
-            queuePendingMessage(messageId: messageId, text: text, peerPublicKeyB64: peerPublicKeyB64,
-                                peerRelayIdHash: peerRelayIdHash, timestamp: timestamp)
-            updateStatus("Queued", forMessageId: messageId, peer: peer)
-            HistoryStore.shared.save()
-            return
-        }
-
-        sendJSON(packet, toIP: ip, port: tcpPort) { [weak self] success in
-            guard let self else { return }
-            let status = success ? "Sent" : "Queued"
-            if success {
-                NetLogger.info("Send", "TCP delivered msgId=\(messageId) peer=\(ip)")
-            } else {
-                NetLogger.info("Send", "TCP failed msgId=\(messageId) peer=\(ip) — queueing locally and falling back to relay")
-                self.queuePendingMessage(
-                    messageId: messageId,
-                    text: text,
-                    peerPublicKeyB64: peerPublicKeyB64,
-                    peerRelayIdHash: peerRelayIdHash,
-                    timestamp: timestamp
-                )
-            }
-            self.updateStatus(status, forMessageId: messageId, peer: peer)
-            HistoryStore.shared.save()
-        }
+        if usableKey { deliverPending(toPeer: peer, immediately: true) }
     }
 
     // Returns a short preview text suitable for showing in a reply chip.
@@ -216,9 +211,9 @@ final class MessagingService {
             "active": active,
             "sender": ConfigStore.shared.config.username,
             "sender_public_key_b64": KeyManager.shared.publicKeyB64,
-            "port": tcpPort,
+            "port": Self.tcpPort,
         ]
-        sendJSON(packet, toIP: ip, port: tcpPort, completion: nil)
+        sendJSON(packet, toIP: ip)
     }
 
     // MARK: - Send receipt
@@ -229,233 +224,411 @@ final class MessagingService {
             "message_id": messageId,
             "sender": ConfigStore.shared.config.username,
             "sender_public_key_b64": KeyManager.shared.publicKeyB64,
-            "port": tcpPort,
+            "port": Self.tcpPort,
         ]
-        sendJSON(packet, toIP: ip, port: tcpPort, completion: nil)
+        sendJSON(packet, toIP: ip)
     }
 
-    // MARK: - Send delete_message ("delete for everyone" notice)
+    /// Tells the peer we have read these messages: now if they are on the LAN,
+    /// otherwise when they next are. The receipt used to count as sent either
+    /// way, so a message read while its sender was away stayed "Delivered".
+    func sendReadReceipts(_ messageIds: [String], toPeer peer: String) {
+        guard !messageIds.isEmpty, PeerID.isKey(peer) else { return }
+        HistoryStore.shared.markReadReceiptsOwed(messageIds, peer: peer)
+        HistoryStore.shared.save()
+        deliverPending(toPeer: peer, immediately: true)
+    }
 
-    // Unencrypted "delete for everyone" notice — same shape as a receipt.
-    // Best-effort: sent over a one-shot TCP connection just like sent_receipt/read_receipt.
-    func sendDeleteMessage(messageId: String,
-                           toPeerIP ip: String,
-                           peerPublicKeyB64: String? = nil,
-                           peerRelayIdHash: String? = nil) {
-        let packet: [String: Any] = [
-            "type": "delete_message",
-            "message_id": messageId,
-            "sender": ConfigStore.shared.config.username,
-            "sender_public_key_b64": KeyManager.shared.publicKeyB64,
-            "port": tcpPort,
-        ]
+    // MARK: - Edit and delete our own messages
+
+    /// "Delete for everyone". The caller has already blanked it locally.
+    func sendDeleteMessage(messageId: String, toPeer peer: String) {
         // Drop the queued copy too — delivering a message the sender has since
         // deleted would be worse than not delivering it at all.
-        dropPendingMessage(messageId: messageId)
-        sendJSON(packet, toIP: ip, port: tcpPort) { [weak self] success in
-            if success {
-                NetLogger.info("Delete", "delivered delete msgId=\(messageId) peer=\(ip)")
-                return
-            }
-            NetLogger.info("Delete", "delete not delivered over LAN msgId=\(messageId) peer=\(ip) — trying relay")
-            guard let key = peerPublicKeyB64 else { return }
-            self?.sendRelayControl(
-                RelayControlEnvelope(op: .delete, target: messageId, text: nil,
-                                     at: Date().timeIntervalSince1970),
-                peerPublicKeyB64: key,
-                peerRelayIdHash: peerRelayIdHash
-            )
-        }
-    }
-
-    /// Removes a still-undelivered message from the local pending queue.
-    private func dropPendingMessage(messageId: String) {
-        let before = ConfigStore.shared.config.pendingMessages.count
         ConfigStore.shared.config.pendingMessages.removeAll { $0.messageId == messageId }
-        guard ConfigStore.shared.config.pendingMessages.count != before else { return }
-        ConfigStore.shared.save()
-        NetLogger.info("Delete", "dropped queued msgId=\(messageId) before delivery")
+        queueControl(.delete, target: messageId, text: nil,
+                     at: Date().timeIntervalSince1970, peer: peer)
     }
 
-    // MARK: - Send edit_message
-
-    /// Sends replacement text for a message we already sent.
+    /// Sends replacement text for a message we already sent. The caller has
+    /// already applied the edit locally.
     ///
-    /// Best-effort in the same sense as `delete_message` — one TCP write, no
-    /// queue and no retry — with one important exception: if the original is
-    /// still sitting in the pending queue (it never reached the peer), the
-    /// queued copy is rewritten so the edit is what eventually gets delivered,
-    /// as the message's first and only version.
-    ///
-    /// Returns nothing; the caller has already applied the edit locally.
-    func sendEditMessage(messageId: String,
-                         newText: String,
-                         toPeerIP ip: String,
-                         peerPublicKeyB64: String,
-                         peerRelayIdHash: String? = nil,
-                         editedAt: Double) {
-        rewritePendingMessage(messageId: messageId, newText: newText)
+    /// An original still waiting in the queue is rewritten, so the superseded
+    /// text is not what gets delivered. The edit is sent as well: a relay copy
+    /// or an attempt whose answer was lost may have carried the old text.
+    func sendEditMessage(messageId: String, newText: String, toPeer peer: String, editedAt: Double) {
+        if let idx = ConfigStore.shared.config.pendingMessages.firstIndex(where: { $0.messageId == messageId }) {
+            ConfigStore.shared.config.pendingMessages[idx].text = newText
+        }
+        queueControl(.edit, target: messageId, text: newText, at: editedAt, peer: peer)
+    }
 
-        // AAD is the ORIGINAL message_id, exactly as for the `text` packet that
-        // carried the first version.
-        let aad = Data(messageId.utf8)
-        guard let (nonceB64, ctB64) = try? SessionCrypto.encryptForPeer(
-            myPrivate: KeyManager.shared.privateKey,
-            peerPublicKeyB64: peerPublicKeyB64,
-            plaintext: Data(newText.utf8),
-            aad: aad
-        ) else {
-            NetLogger.warn("Edit", "encrypt failed msgId=\(messageId) peer=\(ip)")
+    private func queueControl(_ op: RelayControlOp, target: String, text: String?, at: Double, peer: String) {
+        // Only the last change matters: a newer edit replaces a waiting one, and
+        // a delete replaces them all.
+        ConfigStore.shared.config.pendingControls.removeAll {
+            $0.target == target && $0.peerPublicKeyB64 == peer
+        }
+        ConfigStore.shared.config.pendingControls.append(PendingControlConfig(
+            recordId: RelayControlEnvelope.newRecordId(), peerPublicKeyB64: peer,
+            op: op.rawValue, target: target, text: text, at: at))
+        let excess = ConfigStore.shared.config.pendingControls.count - Self.maxPendingControls
+        if excess > 0 { ConfigStore.shared.config.pendingControls.removeFirst(excess) }
+        ConfigStore.shared.save()
+        deliverPending(toPeer: peer, immediately: true)
+    }
+
+    // MARK: - Outbox: LAN
+
+    private enum OutboxItem {
+        case message(String)       // message_id
+        case control(String)       // record_id
+        case readReceipt(String)   // message_id
+    }
+
+    /// Call once at launch, before history is shown.
+    func resumeOutbox() {
+        // Clients before this one kept a relayed message queued even after its
+        // receipt had arrived.
+        let confirmed = ConfigStore.shared.config.pendingMessages.filter { msg in
+            let entry = HistoryStore.shared.entries(forPeer: msg.peerPublicKeyB64)
+                .first { $0.messageId == msg.messageId }
+            return MessageStatus.rank(entry?.status) >= MessageStatus.rank(MessageStatus.delivered)
+        }
+        if !confirmed.isEmpty {
+            let ids = Set(confirmed.map(\.messageId))
+            ConfigStore.shared.config.pendingMessages.removeAll { ids.contains($0.messageId) }
+            ConfigStore.shared.save()
+        }
+        HistoryStore.shared.settleInterruptedSends(
+            queued: Set(ConfigStore.shared.config.pendingMessages.map(\.messageId)))
+    }
+
+    /// Sends a peer everything it is owed, oldest first and one at a time, so
+    /// that messages arrive in the order they were written and a change never
+    /// overtakes the message it changes. Safe to call at any time.
+    func deliverPending(toPeer peer: String, immediately: Bool = false) {
+        guard !lanBusy.contains(peer) else { return }   // the running one gets to it
+        if !immediately, let retryAt = lanRetryAt[peer], Date() < retryAt { return }
+        sendNext(toPeer: peer)
+    }
+
+    private func nextOutboxItem(forPeer peer: String) -> OutboxItem? {
+        if let msg = ConfigStore.shared.config.pendingMessages.first(where: { $0.peerPublicKeyB64 == peer }) {
+            return .message(msg.messageId)
+        }
+        if let control = ConfigStore.shared.config.pendingControls.first(where: { $0.peerPublicKeyB64 == peer }) {
+            return .control(control.recordId)
+        }
+        return HistoryStore.shared.firstOwedReadReceipt(peer: peer).map(OutboxItem.readReceipt)
+    }
+
+    private func sendNext(toPeer peer: String) {
+        guard let item = nextOutboxItem(forPeer: peer) else {
+            lanBusy.remove(peer)
             return
         }
+        // No live address means the peer is not on the LAN right now. Leave it
+        // queued and use the relay rather than dialling an address remembered
+        // from earlier: that address may belong to somebody else by now.
+        let address = route(peer).address
+        guard !address.isEmpty else {
+            lanBusy.remove(peer)
+            showQueued(peer: peer)
+            pumpRelay()
+            return
+        }
+        lanBusy.insert(peer)
+        transport(address, { [weak self] in self?.frame(for: item, peer: peer) }) { [weak self] success in
+            self?.finished(item, peer: peer, address: address, success: success)
+        }
+    }
 
-        let packet: [String: Any] = [
-            "type": "edit_message",
-            "message_id": messageId,
-            "timestamp": editedAt,
+    private func finished(_ item: OutboxItem, peer: String, address: String, success: Bool) {
+        if success {
+            lanRetryAt.removeValue(forKey: peer)
+            settle(item, peer: peer)
+        } else if isStillQueued(item) {
+            NetLogger.info("Send", "TCP failed \(item) peer=\(address) — keeping it queued")
+            lanBusy.remove(peer)
+            lanRetryAt[peer] = Date().addingTimeInterval(pendingRetryInterval)
+            showQueued(peer: peer)
+            return
+        }
+        // Delivered, or withdrawn while we were connecting. Carry on.
+        sendNext(toPeer: peer)
+    }
+
+    private func isStillQueued(_ item: OutboxItem) -> Bool {
+        switch item {
+        case .message(let id): return ConfigStore.shared.config.pendingMessages.contains { $0.messageId == id }
+        case .control(let id): return ConfigStore.shared.config.pendingControls.contains { $0.recordId == id }
+        case .readReceipt:     return true
+        }
+    }
+
+    private func settle(_ item: OutboxItem, peer: String) {
+        switch item {
+        case .message(let id):
+            NetLogger.info("Send", "TCP delivered msgId=\(id) peer=\(peer.prefix(8))")
+            dropPending(id, peer: peer)
+            updateStatus(MessageStatus.sent, forMessageId: id, peer: peer)
+        case .control(let id):
+            NetLogger.info("Send", "TCP delivered change \(id) peer=\(peer.prefix(8))")
+            ConfigStore.shared.config.pendingControls.removeAll { $0.recordId == id }
+            ConfigStore.shared.save()
+        case .readReceipt(let id):
+            HistoryStore.shared.clearOwedReadReceipt(id, peer: peer)
+            // Opening a long thread sends many of these; save after the last.
+            // Losing the record of one only sends it again.
+            if HistoryStore.shared.firstOwedReadReceipt(peer: peer) == nil { HistoryStore.shared.save() }
+        }
+    }
+
+    private func dropPending(_ messageId: String, peer: String) {
+        let before = ConfigStore.shared.config.pendingMessages.count
+        ConfigStore.shared.config.pendingMessages.removeAll {
+            $0.messageId == messageId && $0.peerPublicKeyB64 == peer
+        }
+        if ConfigStore.shared.config.pendingMessages.count != before { ConfigStore.shared.save() }
+    }
+
+    /// Texts only: an attachment is sent, and its bubble kept, by
+    /// FileTransferService, and may be under way while a text fails.
+    private func showQueued(peer: String) {
+        let sending = HistoryStore.shared.entries(forPeer: peer)
+            .filter { !$0.incoming && $0.status == MessageStatus.sending && !$0.text.hasPrefix("__FILE__:") }
+            .compactMap(\.messageId)
+        for id in sending { updateStatus(MessageStatus.queued, forMessageId: id, peer: peer) }
+    }
+
+    /// The packet as it should go out right now, or nil if it no longer should.
+    private func frame(for item: OutboxItem, peer: String) -> Data? {
+        var packet: [String: Any] = [
             "sender": ConfigStore.shared.config.username,
             "sender_public_key_b64": KeyManager.shared.publicKeyB64,
-            "port": tcpPort,
-            "nonce": nonceB64,
-            "ciphertext": ctB64,
+            "port": Self.tcpPort,
         ]
-        sendJSON(packet, toIP: ip, port: tcpPort) { [weak self] success in
-            if success {
-                NetLogger.info("Edit", "delivered edit msgId=\(messageId) peer=\(ip)")
-                return
-            }
-            NetLogger.info("Edit", "edit not delivered over LAN msgId=\(messageId) peer=\(ip) — trying relay")
-            self?.sendRelayControl(
-                RelayControlEnvelope(op: .edit, target: messageId, text: newText, at: editedAt),
-                peerPublicKeyB64: peerPublicKeyB64,
-                peerRelayIdHash: peerRelayIdHash
-            )
-        }
-    }
-
-    // MARK: - Relay control records (offline edit / delete)
-
-    /// Carries an edit or delete to a peer who isn't reachable on the LAN, by
-    /// dropping an encrypted control record in their relay mailbox. They apply
-    /// it on their next poll. No-op when the relay isn't configured for this
-    /// peer — the change then stays local, as it did before.
-    ///
-    /// The record gets its own fresh id rather than the target's: the Worker
-    /// dedups `/store` by `message_id` and answers a repeat with
-    /// `{ok:true,duplicate:true}`, so re-posting under the original's id would
-    /// be dropped while reporting success.
-    private func sendRelayControl(_ envelope: RelayControlEnvelope,
-                                  peerPublicKeyB64: String,
-                                  peerRelayIdHash: String?) {
-        guard let hash = peerRelayIdHash, !hash.isEmpty else {
-            NetLogger.info("Relay", "skip \(envelope.op.rawValue) control for target=\(envelope.target) — peer has no relay_id_hash")
-            return
-        }
-        let recordId = RelayControlEnvelope.newRecordId()
-        let plaintext = envelope.encoded()
-        guard let (nonceB64, ctB64) = try? SessionCrypto.encryptForPeer(
-            myPrivate: KeyManager.shared.privateKey,
-            peerPublicKeyB64: peerPublicKeyB64,
-            plaintext: Data(plaintext.utf8),
-            aad: Data(recordId.utf8)
-        ) else {
-            NetLogger.warn("Relay", "encrypt failed for \(envelope.op.rawValue) control target=\(envelope.target)")
-            return
-        }
-
-        Task {
-            let ok = await RelayClient.shared.store(
-                peerRelayIdHash: hash,
-                messageId: recordId,
-                ciphertextB64: ctB64,
-                nonceB64: nonceB64,
-                timestamp: envelope.at
-            )
-            NetLogger.info("Relay", ok
-                ? "stored \(envelope.op.rawValue) control record=\(recordId) target=\(envelope.target)"
-                : "failed to store \(envelope.op.rawValue) control target=\(envelope.target)")
-        }
-    }
-
-    /// Rewrites a still-undelivered queued message so the peer receives the
-    /// edited text rather than the superseded original.
-    private func rewritePendingMessage(messageId: String, newText: String) {
-        var pending = ConfigStore.shared.config.pendingMessages
-        guard let idx = pending.firstIndex(where: { $0.messageId == messageId }) else { return }
-        pending[idx].text = newText
-        // Deliberately NOT clearing relayStored to force a re-upload: the Worker
-        // dedups /store on message_id and answers a repeat with
-        // {ok:true,duplicate:true}, so the re-upload would be discarded while
-        // reporting success and the peer would still get the original text. A
-        // relay copy is superseded by an edit control record instead (see
-        // sendRelayControl).
-        ConfigStore.shared.config.pendingMessages = pending
-        ConfigStore.shared.save()
-        NetLogger.info("Edit", "rewrote queued msgId=\(messageId) before delivery")
-    }
-
-    // MARK: - Deliver pending messages to a newly-online peer
-
-    func deliverPending(toPeerIP ip: String, peerPublicKeyB64: String) {
-        let now = Date()
-        let toDeliver = ConfigStore.shared.config.pendingMessages.filter { msg in
-            guard msg.peerPublicKeyB64 == peerPublicKeyB64, !pendingInFlight.contains(msg.messageId) else { return false }
-            if let last = pendingLastTry[msg.messageId], now.timeIntervalSince(last) < pendingRetryInterval { return false }
+        // AAD is the message_id; for an edit, the ORIGINAL message's.
+        func encrypt(_ text: String, messageId: String) -> Bool {
+            guard let (nonceB64, ctB64) = try? SessionCrypto.encryptForPeer(
+                myPrivate: KeyManager.shared.privateKey, peerPublicKeyB64: peer,
+                plaintext: Data(text.utf8), aad: Data(messageId.utf8)) else { return false }
+            packet["message_id"] = messageId
+            packet["nonce"] = nonceB64
+            packet["ciphertext"] = ctB64
             return true
         }
-        guard !toDeliver.isEmpty else { return }
 
-        for msg in toDeliver {
-            pendingInFlight.insert(msg.messageId)
-            pendingLastTry[msg.messageId] = now
-
-            let aad = Data(msg.messageId.utf8)
-            guard let (nonceB64, ctB64) = try? SessionCrypto.encryptForPeer(
-                myPrivate: KeyManager.shared.privateKey,
-                peerPublicKeyB64: peerPublicKeyB64,
-                plaintext: Data(msg.text.utf8),
-                aad: aad
-            ) else {
-                pendingInFlight.remove(msg.messageId)
-                continue
+        switch item {
+        case .message(let id):
+            guard let msg = ConfigStore.shared.config.pendingMessages.first(where: { $0.messageId == id }),
+                  encrypt(msg.text, messageId: id) else { return nil }
+            packet["type"] = "text"
+            packet["timestamp"] = msg.timestamp
+            if let replyId = msg.replyToMessageId {
+                packet["reply_to_message_id"] = replyId
+                if let preview = msg.replyToPreview { packet["reply_to_preview"] = preview }
+                if let sender = msg.replyToSender { packet["reply_to_sender"] = sender }
             }
 
-            let packet: [String: Any] = [
-                "type": "text",
-                "message_id": msg.messageId,
-                "timestamp": msg.timestamp,
-                "sender": ConfigStore.shared.config.username,
-                "sender_public_key_b64": KeyManager.shared.publicKeyB64,
-                "port": tcpPort,
-                "nonce": nonceB64,
-                "ciphertext": ctB64,
-            ]
-            let msgId = msg.messageId
-            sendJSON(packet, toIP: ip, port: tcpPort) { [weak self] success in
-                guard let self else { return }
-                // Clearing in-flight on failure lets the next heartbeat retry
-                // after the per-message backoff elapses.
-                self.pendingInFlight.remove(msgId)
-                guard success else { return }
-                self.pendingLastTry.removeValue(forKey: msgId)
-                self.updateStatus("Sent", forMessageId: msgId, peer: peerPublicKeyB64)
-                // Note whether this message had already landed on the relay
-                // before removing it from the queue — if so, clean up the
-                // Worker copy now that direct LAN delivery beat it there.
-                // Best-effort: even if this fails, the global dedup in
-                // handleRelayMessage prevents a stale mailbox copy from ever
-                // showing up as a duplicate.
-                let wasRelayStored = ConfigStore.shared.config.pendingMessages
-                    .first(where: { $0.messageId == msgId })?.relayStored ?? false
-                // Remove only after confirmed delivery so a TCP failure doesn't
-                // silently drop the message from the queue.
-                ConfigStore.shared.config.pendingMessages.removeAll { $0.messageId == msgId }
-                ConfigStore.shared.save()
-                if wasRelayStored {
-                    Task { await RelayClient.shared.delete(messageId: msgId) }
-                }
+        case .control(let id):
+            guard let control = ConfigStore.shared.config.pendingControls.first(where: { $0.recordId == id }),
+                  let op = RelayControlOp(rawValue: control.op) else { return nil }
+            switch op {
+            case .edit:
+                guard let text = control.text, encrypt(text, messageId: control.target) else { return nil }
+                packet["type"] = "edit_message"
+                packet["timestamp"] = control.at
+            case .delete:
+                // Unencrypted — same shape as a receipt.
+                packet["type"] = "delete_message"
+                packet["message_id"] = control.target
+            }
+
+        case .readReceipt(let id):
+            packet["type"] = "read_receipt"
+            packet["message_id"] = id
+        }
+        return try? FrameCodec.encodeDict(packet)
+    }
+
+    // MARK: - Outbox: cloud relay
+
+    /// Uploads whatever is waiting for peers who are not reachable on the LAN.
+    /// Called when something is queued and on every relay poll, so an upload
+    /// that failed — network blip, Worker cold start, a full mailbox — gets
+    /// another chance. A stored message stays queued: "via relay" means it is
+    /// waiting there, and only a receipt or a LAN write ends that.
+    ///
+    /// Each upload is encrypted afresh, since the queue only keeps plaintext.
+    func pumpRelay() {
+        let current = relay.endpoint
+        expireRelayCopies(endpoint: current)
+        guard let endpoint = current else { return }
+        if endpoint != relayRetryEndpoint {
+            relayRetryEndpoint = endpoint
+            relayRetryAt = [:]
+            relayFailures = [:]
+        }
+        guard !relayPumping, nextRelayUpload(endpoint: endpoint) != nil else { return }
+        relayPumping = true
+        Task { [weak self] in
+            while let self, let upload = self.nextRelayUpload(endpoint: endpoint) {
+                NetLogger.info("Relay", "store \(upload.messageId) — uploading to cloud relay mailbox")
+                let outcome = await self.relay.store(upload)
+                self.relayAnswered(outcome, id: upload.messageId, endpoint: endpoint)
+                if outcome == .unavailable { break }    // the next poll tries again
+            }
+            self?.relayPumping = false
+        }
+    }
+
+    /// Whether something that is not on the relay now may be posted to it.
+    /// A first upload always may. A second one may not go to a Worker that
+    /// would not know the first had been collected: a recipient who has deleted
+    /// the message since could see it come back.
+    private func mayUpload(_ copy: RelayCopy?, madeAt: Double, endpoint: String) -> Bool {
+        guard let copy else { return true }
+        guard Date().timeIntervalSince1970 - madeAt < Self.relayRepostWindow else { return false }
+        return copy.tracked || (!copy.url.isEmpty && copy.url != endpoint)
+    }
+
+    private func nextRelayUpload(endpoint: String) -> RelayStoreRequest? {
+        let now = Date()
+        func mailbox(_ peer: String, _ id: String) -> String? {
+            if let retryAt = relayRetryAt[id], now < retryAt { return nil }
+            let route = self.route(peer)
+            // While a peer is on the LAN the relay is only for what the LAN has
+            // already failed to deliver.
+            guard route.address.isEmpty || (lanRetryAt[peer] != nil && !lanBusy.contains(peer)),
+                  let hash = route.relayIdHash, !hash.isEmpty else { return nil }
+            return hash
+        }
+        func request(_ id: String, _ text: String, _ peer: String, _ hash: String, _ at: Double) -> RelayStoreRequest? {
+            guard let (nonceB64, ctB64) = try? SessionCrypto.encryptForPeer(
+                myPrivate: KeyManager.shared.privateKey, peerPublicKeyB64: peer,
+                plaintext: Data(text.utf8), aad: Data(id.utf8)) else { return nil }
+            return RelayStoreRequest(
+                relayIdHash: hash, messageId: id, ciphertextB64: ctB64, nonceB64: nonceB64,
+                senderUsername: ConfigStore.shared.config.username,
+                senderPublicKeyB64: KeyManager.shared.publicKeyB64,
+                timestamp: at, ttlS: RelayClient.ttlSeconds)
+        }
+
+        let config = ConfigStore.shared.config
+        for msg in config.pendingMessages
+            where !msg.relayStored && mayUpload(msg.relayCopy, madeAt: msg.timestamp, endpoint: endpoint) {
+            guard let hash = mailbox(msg.peerPublicKeyB64, msg.messageId),
+                  var upload = request(msg.messageId, msg.text, msg.peerPublicKeyB64, hash, msg.timestamp)
+            else { continue }
+            if let replyId = msg.replyToMessageId,
+               let quote = RelayReply(messageId: replyId, preview: msg.replyToPreview, sender: msg.replyToSender)
+                .sealed(for: msg.peerPublicKeyB64, messageId: msg.messageId) {
+                upload.replyB64 = quote.b64
+                upload.replyNonceB64 = quote.nonceB64
+            }
+            return upload
+        }
+        // A change waits for its message: in the mailbox ahead of it, it would
+        // find nothing to change and be spent.
+        let notYetUploaded = Set(config.pendingMessages
+            .filter { !$0.relayStored && $0.relayCopy == nil }.map(\.messageId))
+        for control in config.pendingControls
+            where !control.relayStored && !notYetUploaded.contains(control.target)
+            && mayUpload(control.relayCopy, madeAt: control.at, endpoint: endpoint) {
+            guard let hash = mailbox(control.peerPublicKeyB64, control.recordId),
+                  let op = RelayControlOp(rawValue: control.op) else { continue }
+            let envelope = RelayControlEnvelope(op: op, target: control.target, text: control.text, at: control.at)
+            if let upload = request(control.recordId, envelope.encoded(), control.peerPublicKeyB64, hash, control.at) {
+                return upload
             }
         }
+        return nil
+    }
+
+    private func relayAnswered(_ outcome: RelayStoreOutcome, id: String, endpoint: String) {
+        func retry(in seconds: TimeInterval) { relayRetryAt[id] = Date().addingTimeInterval(seconds) }
+        func backOff(limit: TimeInterval) {
+            let failures = relayFailures[id, default: 0]
+            relayFailures[id] = failures + 1
+            retry(in: min(30 * pow(2, Double(min(failures, 10))), limit))
+        }
+        switch outcome {
+        case .stored(let tracked):
+            relayRetryAt.removeValue(forKey: id)
+            relayFailures.removeValue(forKey: id)
+            let copy = RelayCopy(at: Date().timeIntervalSince1970, url: endpoint, tracked: tracked)
+            if let i = ConfigStore.shared.config.pendingMessages.firstIndex(where: { $0.messageId == id }) {
+                ConfigStore.shared.config.pendingMessages[i].relayStored = true
+                ConfigStore.shared.config.pendingMessages[i].relayCopy = copy
+                showOnRelay(id, true)
+            } else if let i = ConfigStore.shared.config.pendingControls.firstIndex(where: { $0.recordId == id }) {
+                ConfigStore.shared.config.pendingControls[i].relayStored = true
+                ConfigStore.shared.config.pendingControls[i].relayCopy = copy
+            }
+            ConfigStore.shared.save()
+
+        case .collected:
+            // The recipient's client took it out of the mailbox. That is the
+            // relay's word, not a receipt, so it is shown as sent and no more.
+            NetLogger.info("Relay", "\(id) was already collected — no longer queued")
+            if let msg = ConfigStore.shared.config.pendingMessages.first(where: { $0.messageId == id }) {
+                dropPending(id, peer: msg.peerPublicKeyB64)
+                updateStatus(MessageStatus.sent, forMessageId: id, peer: msg.peerPublicKeyB64)
+                showOnRelay(id, true)
+            }
+            ConfigStore.shared.config.pendingControls.removeAll { $0.recordId == id }
+            ConfigStore.shared.save()
+
+        case .refused(let status):
+            // The same bytes would be refused every 30 seconds for ever. It
+            // stays queued for the LAN.
+            NetLogger.warn("Relay", "store \(id) refused with HTTP \(status) — next try in a day")
+            retry(in: 86_400)
+        case .full:
+            NetLogger.warn("Relay", "store \(id) — mailbox full, will retry")
+            backOff(limit: 1800)
+        case .unavailable:
+            NetLogger.warn("Relay", "store \(id) not confirmed by Worker — will retry")
+            backOff(limit: 300)
+        }
+    }
+
+    /// Takes back "via relay" from copies that are gone: past the Worker's 72
+    /// hours, or on a relay we no longer use. Time runs while the relay is off.
+    private func expireRelayCopies(endpoint: String?) {
+        let now = Date().timeIntervalSince1970
+        // Queues from before copies were recorded: the send time is the
+        // earliest it can have been stored.
+        func expired(_ copy: RelayCopy?, madeAt: Double) -> RelayCopy? {
+            let copy = copy ?? RelayCopy(at: madeAt, url: endpoint ?? "", tracked: false)
+            return (endpoint != nil && copy.url != endpoint) || now - copy.at >= Self.relayCopyLifetime ? copy : nil
+        }
+        var changed = false
+        for i in ConfigStore.shared.config.pendingMessages.indices {
+            let msg = ConfigStore.shared.config.pendingMessages[i]
+            guard msg.relayStored, let copy = expired(msg.relayCopy, madeAt: msg.timestamp) else { continue }
+            NetLogger.info("Relay", "relay copy of \(msg.messageId) is gone and nobody confirmed it — queued again")
+            ConfigStore.shared.config.pendingMessages[i].relayStored = false
+            ConfigStore.shared.config.pendingMessages[i].relayCopy = copy
+            showOnRelay(msg.messageId, false)
+            changed = true
+        }
+        for i in ConfigStore.shared.config.pendingControls.indices {
+            let control = ConfigStore.shared.config.pendingControls[i]
+            guard control.relayStored, let copy = expired(control.relayCopy, madeAt: control.at) else { continue }
+            ConfigStore.shared.config.pendingControls[i].relayStored = false
+            ConfigStore.shared.config.pendingControls[i].relayCopy = copy
+            changed = true
+        }
+        if changed { ConfigStore.shared.save() }
+    }
+
+    private func showOnRelay(_ messageId: String, _ stored: Bool) {
+        HistoryStore.shared.markRelayDelivery(messageId: messageId, stored: stored)
+        HistoryStore.shared.save()
+        onDeliveryPathUpdate?(messageId, stored)
     }
 
     // MARK: - Private receive handlers
@@ -479,8 +652,10 @@ final class MessagingService {
         // Duplicate suppression: heartbeat-driven queue retries (and a sender
         // whose sent_receipt got lost) can legitimately re-send a message we
         // already have. Don't append it twice — but do re-acknowledge, because
-        // a re-send means the sender never saw our first receipt.
-        if HistoryStore.shared.entries(forPeer: peer).contains(where: { $0.messageId == pkt.messageId }) {
+        // a re-send means the sender never saw our first receipt. The ledger
+        // knows the ones that have since been deleted here.
+        if HistoryStore.shared.entries(forPeer: peer).contains(where: { $0.messageId == pkt.messageId })
+            || DeliveredLedger.shared.contains(pkt.messageId, peer: peer) {
             NetLogger.info("Recv", "duplicate text msgId=\(pkt.messageId) peer=\(ip) — re-sending receipt only")
             sendReceipt(type: "sent_receipt", messageId: pkt.messageId, toPeerIP: ip)
             return
@@ -518,13 +693,27 @@ final class MessagingService {
         onMessageReceived?(peer, entry)
 
         // Emit typing=false and sent_receipt (delivered)
-        onTypingUpdate?(peer, pkt.sender, false)
+        showTyping(peer: peer, sender: pkt.sender, active: false)
         sendReceipt(type: "sent_receipt", messageId: pkt.messageId, toPeerIP: ip)
     }
 
     private func handleTyping(_ pkt: TypingPacket, fromIP ip: String) {
         guard let peer = claimedPeer(pkt.senderPublicKeyB64, fromIP: ip, "typing") else { return }
-        onTypingUpdate?(peer, pkt.sender, pkt.active)
+        showTyping(peer: peer, sender: pkt.sender, active: pkt.active)
+    }
+
+    /// typing=false is a packet like any other and can be lost — the sender
+    /// quits, sleeps or leaves the network — so "typing…" also ends by itself.
+    private func showTyping(peer: String, sender: String, active: Bool) {
+        typingExpiries.removeValue(forKey: peer)?.cancel()
+        onTypingUpdate?(peer, sender, active)
+        guard active else { return }
+        typingExpiries[peer] = Task { [weak self, typingExpiry] in
+            try? await Task.sleep(for: .seconds(typingExpiry))
+            guard !Task.isCancelled, let self else { return }
+            self.typingExpiries.removeValue(forKey: peer)
+            self.onTypingUpdate?(peer, sender, false)
+        }
     }
 
     // Applies an inbound "delete for everyone" notice: marks the matching
@@ -536,9 +725,19 @@ final class MessagingService {
         // a device can only withdraw what that same device said.
         guard HistoryStore.shared.markDeleted(messageId: pkt.messageId, peer: peer, requireIncoming: true) else {
             NetLogger.info("Delete", "ignored inbound delete msgId=\(pkt.messageId) peer=\(ip) — no deletable incoming message")
+            rememberWithdrawn(pkt.messageId, peer: peer)
             return
         }
         onMessageDeleted?(peer, pkt.messageId)
+    }
+
+    /// A delete can overtake its message when they travel by different routes.
+    /// Without this the message then arrived and stayed.
+    private func rememberWithdrawn(_ messageId: String, peer: String) {
+        guard WireID.isValid(messageId),
+              !HistoryStore.shared.entries(forPeer: peer).contains(where: { $0.messageId == messageId })
+        else { return }
+        DeliveredLedger.shared.record([messageId], peer: peer)
     }
 
     // Applies an inbound edit: replaces the stored text of the peer's own
@@ -598,6 +797,7 @@ final class MessagingService {
             guard HistoryStore.shared.markDeleted(
                     messageId: envelope.target, peer: peer, requireIncoming: true) else {
                 NetLogger.info("Relay", "ignored relayed delete target=\(envelope.target) peer=\(peer.prefix(8)) — no deletable incoming message")
+                rememberWithdrawn(envelope.target, peer: peer)
                 return
             }
             NetLogger.info("Relay", "applied relayed delete target=\(envelope.target) peer=\(peer.prefix(8))")
@@ -614,6 +814,8 @@ final class MessagingService {
         // late "Sent" dispatch from the sender's own TCP-write completion
         // cannot regress this, and a "Delivered" cannot regress a prior "Read".
         updateStatus(status, forMessageId: pkt.messageId, peer: peer)
+        // It has arrived, whichever way it went: stop re-sending it.
+        dropPending(pkt.messageId, peer: peer)
     }
 
     // MARK: - Helpers
@@ -627,98 +829,6 @@ final class MessagingService {
         onStatusUpdate?(peer, id, status)
     }
 
-    private func queuePendingMessage(
-        messageId: String,
-        text: String,
-        peerPublicKeyB64: String,
-        peerRelayIdHash: String?,
-        timestamp: Double
-    ) {
-        let username = ConfigStore.shared.config.contacts.first { $0.publicKeyB64 == peerPublicKeyB64 }?.username ?? "Unknown"
-        let pending = PendingMessageConfig(
-            messageId: messageId,
-            peerPublicKeyB64: peerPublicKeyB64,
-            peerUsername: username,
-            text: text,
-            timestamp: timestamp
-        )
-        ConfigStore.shared.config.pendingMessages.append(pending)
-        ConfigStore.shared.save()
-
-        // Upload to cloud relay (only if peer was confirmed offline before sending —
-        // the relay hash is nil when the peer was online, preventing spurious relay use).
-        guard let hash = peerRelayIdHash, !hash.isEmpty else {
-            NetLogger.info("Relay", "skip store msgId=\(messageId) — peer online or has no relay_id_hash; message queued locally only")
-            return
-        }
-        retryRelayStore(messageId: messageId, peerRelayIdHash: hash)
-    }
-
-    // MARK: - Cloud relay outbox retry
-
-    /// Attempts (or retries) uploading a queued message to the cloud relay
-    /// Worker. Re-encrypts fresh on every call — a new nonce per attempt,
-    /// same pattern as deliverPending's direct-TCP retries — since the
-    /// pending queue only persists plaintext. Backed off per-message so a
-    /// persistently unreachable Worker doesn't get hammered; the in-flight
-    /// guard prevents a concurrent duplicate attempt for the same message.
-    /// The relay poll timer calls this for every not-yet-confirmed pending
-    /// message (see AppModel.retryRelayOutbox) so a store that failed on
-    /// the first attempt — transient network blip, Worker cold start, a
-    /// full inbox — eventually gets through instead of being lost forever.
-    func retryRelayStore(messageId: String, peerRelayIdHash: String) {
-        guard !relayOutboxInFlight.contains(messageId) else { return }
-        if let last = relayOutboxLastTry[messageId], Date().timeIntervalSince(last) < pendingRetryInterval { return }
-        guard let msg = ConfigStore.shared.config.pendingMessages.first(where: { $0.messageId == messageId }),
-              !msg.relayStored else { return }
-
-        relayOutboxInFlight.insert(messageId)
-        relayOutboxLastTry[messageId] = Date()
-
-        let aad = Data(messageId.utf8)
-        guard let (nonceB64, ctB64) = try? SessionCrypto.encryptForPeer(
-            myPrivate: KeyManager.shared.privateKey,
-            peerPublicKeyB64: msg.peerPublicKeyB64,
-            plaintext: Data(msg.text.utf8),
-            aad: aad
-        ) else {
-            relayOutboxInFlight.remove(messageId)
-            return
-        }
-
-        NetLogger.info("Relay", "store msgId=\(messageId) peer=\(msg.peerPublicKeyB64.prefix(8)) — uploading to cloud relay mailbox")
-        Task { [weak self] in
-            guard let self else { return }
-            let confirmed = await RelayClient.shared.store(
-                peerRelayIdHash: peerRelayIdHash,
-                messageId: messageId,
-                ciphertextB64: ctB64,
-                nonceB64: nonceB64,
-                timestamp: msg.timestamp
-            )
-            self.relayOutboxInFlight.remove(messageId)
-            guard confirmed else {
-                NetLogger.warn("Relay", "store msgId=\(messageId) not confirmed by Worker — will retry")
-                return
-            }
-            self.relayOutboxLastTry.removeValue(forKey: messageId)
-            self.markRelayStored(messageId: messageId)
-        }
-    }
-
-    /// Called once the Worker has confirmed a store. Flips the persisted
-    /// `relayStored` flag (so the outbox retry loop stops retrying it),
-    /// marks the history entry, and notifies the UI immediately.
-    private func markRelayStored(messageId: String) {
-        if let idx = ConfigStore.shared.config.pendingMessages.firstIndex(where: { $0.messageId == messageId }) {
-            ConfigStore.shared.config.pendingMessages[idx].relayStored = true
-            ConfigStore.shared.save()
-        }
-        HistoryStore.shared.markRelayDelivery(messageId: messageId)
-        HistoryStore.shared.save()
-        onDeliveryPathUpdate?(messageId)
-    }
-
     // MARK: - Handle relay-delivered messages (from cloud Worker)
 
     /// Decrypts and processes a message that arrived via the cloud relay.
@@ -728,17 +838,9 @@ final class MessagingService {
     /// the sender if they are on the LAN, empty if not. The message is filed
     /// under the sender's key, which decrypting it proves.
     func handleRelayMessage(_ msg: RelayPendingMessage, replyAddress ip: String) {
-        // Global dedup: the same message may already have arrived over the LAN,
-        // and history written before conversations were filed by key can hold
-        // it under an address-named bucket this key's thread never reads. If we
-        // already have it, just clean up the mailbox so it doesn't linger for
-        // the full TTL.
-        if HistoryStore.shared.containsMessageId(msg.messageId) {
-            NetLogger.info("Relay", "duplicate relay msg \(msg.messageId) — already in history, deleting from mailbox only")
-            Task { await RelayClient.shared.delete(messageId: msg.messageId) }
-            return
-        }
-
+        // Decrypt first, as for a LAN packet: until then the id and the sender
+        // are only claims, and "we already have that" would be said about a
+        // record that is not the message at all.
         let aad = Data(msg.messageId.utf8)
         guard let plaintext = try? SessionCrypto.decryptFromPeer(
             myPrivate: KeyManager.shared.privateKey,
@@ -747,7 +849,23 @@ final class MessagingService {
             ciphertextB64: msg.ciphertextB64,
             aad: aad
         ) else {
-            NetLogger.warn("Relay", "failed to decrypt relay message \(msg.messageId)")
+            // It will not decrypt next time either. Left there, it takes up the
+            // mailbox and is downloaded every 30 seconds for three days.
+            NetLogger.warn("Relay", "failed to decrypt relay message \(msg.messageId) — removing it from the mailbox")
+            acknowledge(msg.ref, readable: false)
+            return
+        }
+
+        // Global dedup: the same message may already have arrived over the LAN,
+        // and history written before conversations were filed by key can hold
+        // it under an address-named bucket this key's thread never reads. The
+        // ledger holds the ones deleted here since.
+        if HistoryStore.shared.containsMessageId(msg.messageId)
+            || DeliveredLedger.shared.contains(msg.messageId, peer: msg.senderPublicKeyB64) {
+            NetLogger.info("Relay", "duplicate relay msg \(msg.messageId) — already delivered, deleting from mailbox only")
+            // The sender is still holding it, so it never saw a receipt.
+            if !ip.isEmpty { sendReceipt(type: "sent_receipt", messageId: msg.messageId, toPeerIP: ip) }
+            acknowledge(msg.ref)
             return
         }
         let text = String(data: plaintext, encoding: .utf8) ?? ""
@@ -759,10 +877,11 @@ final class MessagingService {
             applyRelayControl(envelope, peer: peer)
             // Applied or refused, the record is spent: leaving it would replay
             // on every poll until the Worker's 72-hour TTL expires it.
-            Task { await RelayClient.shared.delete(messageId: msg.messageId) }
+            acknowledge(msg.ref)
             return
         }
 
+        let reply = RelayReply.open(msg)
         let entry = MessageEntry(
             sender: msg.senderUsername,
             text: MessageBody.received(text),
@@ -773,6 +892,9 @@ final class MessagingService {
             messageId: msg.messageId,
             status: "",
             readReceiptSent: false,
+            replyToMessageId: reply?.messageId,
+            replyToPreview: reply?.preview,
+            replyToSender: reply?.sender,
             deliveryPath: "relay"
         )
         HistoryStore.shared.append(entry: entry, forPeer: peer)
@@ -788,28 +910,59 @@ final class MessagingService {
             sendReceipt(type: "sent_receipt", messageId: msg.messageId, toPeerIP: ip)
         }
 
-        // Delete from relay now that we've processed it (best-effort)
-        Task {
-            await RelayClient.shared.delete(messageId: msg.messageId)
+        acknowledge(msg.ref)
+    }
+
+    /// Records that cannot be read at all; see `RelayFetch.malformed`.
+    func discardRelayRecords(_ refs: [RelayRecordRef]) {
+        for ref in refs { acknowledge(ref, readable: false) }
+    }
+
+    /// Deletes a record from our mailbox, once what it brought has reached the
+    /// disk: the mailbox holds the only other copy. One request at a time, for
+    /// the same reason uploads are.
+    private func acknowledge(_ ref: RelayRecordRef, readable: Bool = true) {
+        HistoryStore.shared.afterPendingSaves { saved in
+            // Not on the disk: leave the record. The next poll brings it again,
+            // recognises it, and tries once more.
+            guard saved else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.relayAcks.append((ref, readable))
+                guard !self.relayAcking else { return }
+                self.relayAcking = true
+                while !self.relayAcks.isEmpty {
+                    let next = self.relayAcks.removeFirst()
+                    await self.relay.delete(next.ref, readable: next.readable)
+                }
+                self.relayAcking = false
+            }
         }
     }
 
-    private func sendJSON(_ dict: [String: Any], toIP ip: String, port: Int, completion: ((Bool) -> Void)?) {
-        guard let frame = try? FrameCodec.encodeDict(dict) else { completion?(false); return }
+    // MARK: - Transport
+
+    /// Fire and forget: typing and delivery receipts.
+    private func sendJSON(_ dict: [String: Any], toIP ip: String) {
         // An empty address is a peer that is not on the LAN, and must fail
         // rather than reach `inet_addr("")` — which is 0.0.0.0, and connecting
         // to that reaches this machine's own listener.
-        guard !ip.isEmpty else {
-            DispatchQueue.main.async { completion?(false) }
-            return
-        }
+        guard !ip.isEmpty, let frame = try? FrameCodec.encodeDict(dict) else { return }
+        transport(ip, { frame }, { _ in })
+    }
+
+    nonisolated static func tcpTransport(
+        _ ip: String, _ frame: @escaping @MainActor () -> Data?, _ done: @escaping @MainActor (Bool) -> Void
+    ) {
         DispatchQueue.global(qos: .utility).async {
-            let success = self.fireTCP(frame: frame, toIP: ip, port: port)
-            DispatchQueue.main.async { completion?(success) }
+            let success = fireTCP(toIP: ip, port: tcpPort) {
+                DispatchQueue.main.sync { MainActor.assumeIsolated { frame() } }
+            }
+            DispatchQueue.main.async { MainActor.assumeIsolated { done(success) } }
         }
     }
 
-    nonisolated private func fireTCP(frame: Data, toIP: String, port: Int) -> Bool {
+    nonisolated static func fireTCP(toIP: String, port: Int, frame makeFrame: () -> Data?) -> Bool {
         let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else { return false }
         defer { Darwin.close(fd) }
@@ -849,6 +1002,7 @@ final class MessagingService {
         }
         _ = fcntl(fd, F_SETFL, origFlags)  // restore blocking mode for send
 
+        guard let frame = makeFrame() else { return false }
         var sent = 0
         while sent < frame.count {
             let n = frame.withUnsafeBytes { ptr in
@@ -857,6 +1011,16 @@ final class MessagingService {
             if n <= 0 { return false }
             sent += n
         }
-        return true
+
+        // Say we are done and wait for the peer to close as well, which it does
+        // after reading the frame. Without that the next connection could be
+        // read first, and messages sent in order would show up out of order;
+        // and a peer that dropped us unread would count as delivered. Windows
+        // has always done this. A peer that is merely slow still counts.
+        Darwin.shutdown(fd, SHUT_WR)
+        var closed = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        guard Darwin.poll(&closed, 1, 1_000) > 0 else { return true }
+        var byte: UInt8 = 0
+        return Darwin.recv(fd, &byte, 1, 0) >= 0
     }
 }

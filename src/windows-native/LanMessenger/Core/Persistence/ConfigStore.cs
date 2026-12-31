@@ -32,6 +32,43 @@ public sealed class PendingMessageConfig
     // System.Text.Json tolerates the missing key in previously-queued JSON on
     // disk and defaults to false.
     [JsonPropertyName("relay_stored")]       public bool   RelayStored      { get; set; }
+    // Which upload that was, and when: a relay copy lasts 72 hours, and only on
+    // the relay it was sent to.
+    [JsonPropertyName("relay_copy")]         public RelayCopy? RelayCopy    { get; set; }
+    // The quote, when this is a reply. Without it a reply that had to wait
+    // arrived as an ordinary message.
+    [JsonPropertyName("reply_to_message_id")] public string? ReplyToMessageId { get; set; }
+    [JsonPropertyName("reply_to_preview")]   public string? ReplyToPreview  { get; set; }
+    [JsonPropertyName("reply_to_sender")]    public string? ReplyToSender   { get; set; }
+}
+
+/// <summary>The last upload of a queued message or change to the cloud relay.</summary>
+public sealed class RelayCopy
+{
+    [JsonPropertyName("at")]      public double At      { get; set; }
+    [JsonPropertyName("url")]     public string Url     { get; set; } = "";
+    // The Worker said it remembers collected messages, so an expired copy may
+    // be posted again without bringing back one the recipient has deleted.
+    [JsonPropertyName("tracked")] public bool   Tracked { get; set; }
+}
+
+/// <summary>
+/// An edit or a "delete for everyone" the peer has not been given yet. Kept
+/// until a LAN write succeeds, like a queued message: both used to be tried once
+/// and forgotten, leaving the peer with text its sender had withdrawn.
+/// </summary>
+public sealed class PendingControlConfig
+{
+    // The id its relay record is stored under. Fixed, so a retry replaces
+    // nothing and duplicates nothing.
+    [JsonPropertyName("record_id")]           public string RecordId         { get; set; } = "";
+    [JsonPropertyName("peer_public_key_b64")] public string PeerPublicKeyB64 { get; set; } = "";
+    [JsonPropertyName("op")]                  public string Op               { get; set; } = "";   // "edit" or "delete"
+    [JsonPropertyName("target")]              public string Target           { get; set; } = "";   // message_id of the message it changes
+    [JsonPropertyName("text")]                public string? Text            { get; set; }
+    [JsonPropertyName("at")]                  public double At               { get; set; }
+    [JsonPropertyName("relay_stored")]        public bool   RelayStored      { get; set; }
+    [JsonPropertyName("relay_copy")]          public RelayCopy? RelayCopy    { get; set; }
 }
 
 // A file on its way to a peer. Stays here from the moment it is chosen until it
@@ -54,6 +91,7 @@ public sealed class AppConfig
     [JsonPropertyName("hidden_conversations")]  public List<string> HiddenConversations { get; set; } = [];
     [JsonPropertyName("archived_conversations")] public List<string> ArchivedConversations { get; set; } = [];
     [JsonPropertyName("pending_messages")]      public List<PendingMessageConfig> PendingMessages { get; set; } = [];
+    [JsonPropertyName("pending_controls")]      public List<PendingControlConfig> PendingControls { get; set; } = [];
     [JsonPropertyName("pending_files")]         public List<PendingFileConfig> PendingFiles { get; set; } = [];
     [JsonPropertyName("update_server_url")]     public string UpdateServerURL    { get; set; } = "";
     [JsonPropertyName("inbox_dir")]             public string InboxDir           { get; set; } = "";
@@ -131,6 +169,7 @@ public sealed class AppConfig
         config.HiddenConversations   = Present(config.HiddenConversations);
         config.ArchivedConversations = Present(config.ArchivedConversations);
         config.PendingMessages       = Present(config.PendingMessages);
+        config.PendingControls       = Present(config.PendingControls);
         config.PendingFiles          = Present(config.PendingFiles);
         return config;
 

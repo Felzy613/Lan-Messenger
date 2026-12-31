@@ -1,3 +1,6 @@
+using LanMessenger.Core.Crypto;
+using LanMessenger.Core.Protocol;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -19,10 +22,10 @@ public enum RelayControlOp { Edit, Delete }
 /// message was edited or deleted. Two consequences that matter:
 ///
 ///  * The record is stored under its own fresh message_id, never the target's.
-///    The Worker dedups /store on message_id and returns {ok:true,
-///    duplicate:true} for a repeat, so re-uploading under the original's id
-///    would be silently discarded while reporting success. A fresh id also
-///    means this works whether or not the original is still in the mailbox.
+///    The Worker answers a repeated id without storing it as a replacement
+///    (older ones discard it outright), so re-uploading under the original's id
+///    would change nothing while reporting success. A fresh id also means this
+///    works whether or not the original is still in the mailbox.
 ///  * A client older than 1.7 has no idea what this is and renders the marker
 ///    line as a literal chat message. Both ends need 1.7+ for relayed edits.
 /// </summary>
@@ -86,27 +89,56 @@ public sealed record RelayControlEnvelope(RelayControlOp Op, string Target, stri
 
         // A target that isn't a message id can't match anything; reject it here
         // rather than letting it reach the history store.
-        if (!IsMessageId(payload.Target)) return null;
+        if (!WireId.IsValid(payload.Target)) return null;
         // An edit with no replacement body would blank the message.
         if (op == RelayControlOp.Edit && string.IsNullOrEmpty(payload.Text)) return null;
 
         return new RelayControlEnvelope(op, payload.Target, payload.Text, payload.At);
     }
 
-    /// 32 lowercase hex characters — the uuid4().hex form PROTOCOL.md requires
-    /// of every message_id.
-    public static bool IsMessageId(string? s)
-    {
-        if (s is null || s.Length != 32) return false;
-        foreach (var c in s)
-        {
-            var ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-            if (!ok) return false;
-        }
-        return true;
-    }
-
     /// Fresh id for the relay record that carries this envelope. Deliberately
     /// not the target's id — see the type's note on Worker dedup.
     public static string NewRecordId() => Guid.NewGuid().ToString("N").ToLowerInvariant();
+}
+
+/// <summary>
+/// The quote of a reply that goes through the relay.
+///
+/// Encrypted like the message, but beside it rather than inside: a client that
+/// does not know the two extra fields ignores them and still shows the message,
+/// where a marker in the text would be shown to the user as it is.
+/// </summary>
+public sealed record RelayReply(
+    [property: JsonPropertyName("reply_to_message_id")] string  MessageId,
+    [property: JsonPropertyName("reply_to_preview")]    string? Preview,
+    [property: JsonPropertyName("reply_to_sender")]     string? Sender)
+{
+    /// Bound to the message it belongs to, and never equal to a message's own
+    /// AAD, so neither ciphertext can be passed off as the other.
+    public static byte[] AadFor(string messageId) => Encoding.UTF8.GetBytes("reply:" + messageId);
+
+    public (string NonceB64, string CiphertextB64) Sealed(string peer, string messageId) =>
+        SessionCrypto.EncryptForPeer(KeyManager.Shared.PrivateKey, peer,
+                                     JsonSerializer.SerializeToUtf8Bytes(this), AadFor(messageId));
+
+    /// Null when there is no quote, or none that can be read. The message is
+    /// shown either way.
+    public static RelayReply? Open(RelayPendingMessage msg)
+    {
+        if (msg.ReplyB64 is null || msg.ReplyNonceB64 is null) return null;
+        try
+        {
+            var reply = JsonSerializer.Deserialize<RelayReply>(SessionCrypto.DecryptFromPeer(
+                KeyManager.Shared.PrivateKey, msg.SenderPublicKeyB64,
+                msg.ReplyNonceB64, msg.ReplyB64, AadFor(msg.MessageId)));
+            if (reply is null || !WireId.IsValid(reply.MessageId)) return null;
+            // Saved with the message, like the quote in a LAN packet.
+            return reply with
+            {
+                Preview = MessageBody.ReceivedPreview(reply.Preview),
+                Sender  = MessageBody.ReceivedPreview(reply.Sender),
+            };
+        }
+        catch (Exception) { return null; }
+    }
 }

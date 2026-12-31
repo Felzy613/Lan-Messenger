@@ -107,20 +107,24 @@ public class InboundPacketTests
 
     // MARK: - The relay
 
+    private static readonly string SenderKey = Convert.ToBase64String(Enumerable.Repeat((byte)7, 32).ToArray());
+
     private static string Record(string id, string timestamp = "1715000000", string cipher = "\"AA==\"") =>
-        $$"""{"message_id":"{{id}}","ciphertext_b64":{{cipher}},"nonce_b64":"AA==","sender_username":"Bob","sender_public_key_b64":"k","timestamp":{{timestamp}}}""";
+        $$"""{"message_id":"{{id}}","ciphertext_b64":{{cipher}},"nonce_b64":"AA==","sender_username":"Bob","sender_public_key_b64":"{{SenderKey}}","timestamp":{{timestamp}}}""";
 
     /// Anybody can leave a record there, and one nobody could read used to hold
     /// back every other message until it expired.
     [TestMethod]
     public void OneBadRelayRecordDoesNotHoldBackTheOthers()
     {
-        const string other = "00112233445566778899aabbccddeeff";
+        const string other = "00112233445566778899aabbccddeeff", undated = "cccccccccccccccccccccccccccccccc";
         var mailbox = "[" + string.Join(",",
-            Record(Good), "5", "null", "{}", Record("../../x"), Record(Good, timestamp: "null"),
+            Record(Good), "5", "null", "{}", Record("../../x"), Record(undated, timestamp: "null"),
             Record(Good, cipher: "null"), Record(other)) + "]";
-        CollectionAssert.AreEqual(new[] { Good, other },
-            RelayClient.DecodePending(mailbox).Select(m => m.MessageId).ToArray());
+        var messages = RelayClient.DecodePending(mailbox)!.Messages;
+        CollectionAssert.AreEqual(new[] { Good, undated, other }, messages.Select(m => m.MessageId).ToArray());
+        Assert.IsTrue(messages.All(m => WireTimestamp.IsValid(m.Timestamp)));
+        Assert.IsNull(RelayClient.DecodePending("""{"error":"x"}"""));
     }
 
     /// Swift cannot decode such a number at all; here it reads as infinity.

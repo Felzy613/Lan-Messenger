@@ -185,6 +185,8 @@ struct ComposerView: View {
         }
         .frame(height: clampedHeight)
         .onChange(of: draft) { newValue in
+            // Putting a saved draft back when the chat is opened is not typing.
+            guard editTarget != nil || newValue != model.drafts[peerID] else { return }
             typingTimer?.cancel()
             if newValue.isEmpty {
                 model.sendTyping(false, toPeer: peerID)

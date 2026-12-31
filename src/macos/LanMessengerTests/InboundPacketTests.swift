@@ -120,19 +120,23 @@ final class InboundPacketTests: XCTestCase {
 
     // MARK: - The relay mailbox
 
+    private static let senderKey = Data(repeating: 7, count: 32).base64EncodedString()
+
     private func record(_ id: String, timestamp: String = "1715000000") -> String {
-        #"{"message_id":"\#(id)","ciphertext_b64":"AA==","nonce_b64":"AA==","sender_username":"Bob","sender_public_key_b64":"k","timestamp":\#(timestamp)}"#
+        #"{"message_id":"\#(id)","ciphertext_b64":"AA==","nonce_b64":"AA==","sender_username":"Bob","sender_public_key_b64":"\#(Self.senderKey)","timestamp":\#(timestamp)}"#
     }
 
     /// Anybody can leave a record there, and one nobody could read used to hold
     /// back every other message until it expired.
     func testOneBadRelayRecordDoesNotHoldBackTheOthers() throws {
         let a = "aabbccddeeff00112233445566778899", b = "00112233445566778899aabbccddeeff"
+        let c = String(repeating: "c", count: 32)
         let mailbox = "[" + [
-            record(a), "5", "null", "{}", record("../../x"), record(a, timestamp: "null"),
-            record(a, timestamp: "1e999"), record(b),
+            record(a), "5", "null", "{}", record("../../x"), record(c, timestamp: "null"), record(b),
         ].joined(separator: ",") + "]"
-        XCTAssertEqual(try RelayClient.decodePending(Data(mailbox.utf8)).map(\.messageId), [a, b])
-        XCTAssertThrowsError(try RelayClient.decodePending(Data(#"{"error":"x"}"#.utf8)))
+        let messages = RelayClient.decodePending(Data(mailbox.utf8))?.messages
+        XCTAssertEqual(messages?.map(\.messageId), [a, c, b])
+        XCTAssertTrue(messages?.allSatisfy { WireTimestamp.isValid($0.timestamp) } ?? false)
+        XCTAssertNil(RelayClient.decodePending(Data(#"{"error":"x"}"#.utf8)))
     }
 }

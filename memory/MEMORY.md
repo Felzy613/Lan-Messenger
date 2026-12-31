@@ -12,6 +12,7 @@ sessions and should stay aligned with the current native app tree.
 - [Windows single instance and toast clicks](windows-single-instance.md) — 2026-12-30: toast clicks started second copies of the app that split incoming messages between windows; the fix, and what to check at a real desktop.
 
 - [Hostile packets and connections](network-safety.md) — 2026-12-30: what one packet or a handful of connections from a stranger on the LAN could do to either app, how each was closed, and what is still open.
+- [Message delivery](message-delivery.md) — 2026-12-30: messages that were lost, came back, or showed a false status, in both apps and the relay Worker; the outbox and ledger that prevent it, and the Worker that still has to be deployed.
 - [Failed reads, writes and updates must not lose user data](data-safety.md) — 2026-12-30: how a failed Keychain/DPAPI read, a damaged file or a failed update cost users their identity, contacts, queues or history, and the rules that prevent it now.
 - [File transfers are whole or reported as failed](file-transfers.md) — 2026-12-30: how files were lost, corrupted or shown as Delivered when they were not, what happens instead, and what a sender still cannot be told.
 - [Chat UI fixes](chat-ui.md) — 2026-12-30: film crash, false read receipts, lost drafts, files sent to the wrong chat, picture bombs, and what still needs checking at a real desktop.

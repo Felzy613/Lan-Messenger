@@ -41,6 +41,10 @@ struct MessageEntry: Codable, Identifiable {
     // Why an attachment was not sent or did not arrive, as its bubble says it.
     // nil for every other entry; older versions ignore the field.
     var fileError: String?
+    // Set on an incoming message that has been read here while its sender could
+    // not be told. `readReceiptSent` really means "read"; this is the part of
+    // its name it could not promise. Cleared when the receipt is written.
+    var readReceiptOwed: Bool?
 
     enum CodingKeys: String, CodingKey {
         case sender, text, incoming, timestamp, status
@@ -54,6 +58,7 @@ struct MessageEntry: Codable, Identifiable {
         case edited
         case editedAt = "edited_at"
         case fileError = "file_error"
+        case readReceiptOwed = "read_receipt_owed"
         // _stableId is intentionally excluded — it is a session-only value, never persisted.
     }
 
@@ -99,6 +104,7 @@ struct MessageEntry: Codable, Identifiable {
         editedAt = try c.decodeIfPresent(Double.self, forKey: .editedAt)
             .flatMap { WireTimestamp.isValid($0) ? $0 : nil }
         fileError = try c.decodeIfPresent(String.self, forKey: .fileError)
+        readReceiptOwed = try c.decodeIfPresent(Bool.self, forKey: .readReceiptOwed)
         _stableId = UUID().uuidString  // generated once at decode time; stable for the session
         if isForgedRecord { text = MessageBody.plain(text) }
     }
@@ -322,20 +328,23 @@ final class HistoryStore {
         saveQueue.async { self.writePending() }
     }
 
-    // Runs on saveQueue only, which is what keeps saves in order.
-    private func writePending() {
+    // Runs on saveQueue only, which is what keeps saves in order. False when what
+    // was waiting could not be written; it is still waiting then.
+    @discardableResult
+    private func writePending() -> Bool {
         let next = pendingLock.withLock { () -> Snapshot? in
             defer { pending = nil }
             return pending
         }
-        guard let snapshot = next else { return }   // a later save took it along
+        guard let snapshot = next else { return true }   // a later save took it along
         do {
             let fileJSON = try HistoryCrypto.encryptHistory(plaintext: snapshot.plaintext, privateKey: snapshot.key)
-            if file.write(Data(fileJSON.utf8)) { return }   // SafeFile logged why not
+            if file.write(Data(fileJSON.utf8)) { return true }   // SafeFile logged why not
         } catch {
             NetLogger.error("Storage", "history.enc could not be encrypted: \(error)")
         }
         pendingLock.withLock { if pending == nil { pending = snapshot } }
+        return false
     }
 
     /// Writes what has not reached the disk yet, waiting at most `timeout`.
@@ -360,7 +369,63 @@ final class HistoryStore {
     func append(entry: MessageEntry, forPeer peer: String) {
         var entries = history[peer] ?? []
         entries.append(entry)
+        rememberDelivered(entries.dropLast(Self.maxEntriesPerPeer), peer: peer)
         history[peer] = Array(entries.suffix(Self.maxEntriesPerPeer))
+    }
+
+    /// Entries about to leave history: a copy that arrives later must still be
+    /// recognised as one we have had. See `DeliveredLedger`.
+    private func rememberDelivered<S: Sequence>(_ entries: S, peer: String) where S.Element == MessageEntry {
+        let ids = entries.filter(\.incoming).compactMap(\.messageId)
+        if !ids.isEmpty { DeliveredLedger.shared.record(ids, peer: peer) }
+    }
+
+    /// Runs `work` once every save requested so far has been tried, with whether
+    /// everything is on the disk.
+    func afterPendingSaves(_ work: @escaping @Sendable (_ saved: Bool) -> Void) {
+        saveQueue.async { work(self.writePending()) }
+    }
+
+    /// Puts right what an earlier run left as "Sending" when it stopped. A
+    /// message still queued is just that. One that is not was never saved for
+    /// a retry (versions before the outbox kept it first), so nothing will
+    /// ever send it, and saying "Sending" for good hides that. Attachments have
+    /// a queue of their own.
+    func settleInterruptedSends(queued: Set<String>) {
+        var changed = false
+        for (peer, entries) in history {
+            var updated = entries
+            for i in updated.indices where !updated[i].incoming && updated[i].status == MessageStatus.sending
+                && !updated[i].text.hasPrefix("__FILE__:") {
+                let isQueued = updated[i].messageId.map(queued.contains) ?? false
+                updated[i].status = isQueued ? MessageStatus.queued : MessageStatus.failed
+                changed = true
+            }
+            history[peer] = updated
+        }
+        if changed { save() }
+    }
+
+    // MARK: - Read receipts still to be sent
+
+    func markReadReceiptsOwed(_ messageIds: [String], peer: String) {
+        guard var entries = history[peer] else { return }
+        let ids = Set(messageIds)
+        for i in entries.indices where entries[i].incoming && entries[i].messageId.map(ids.contains) == true {
+            entries[i].readReceiptOwed = true
+        }
+        history[peer] = entries
+    }
+
+    /// Oldest first. Bounded by the history cap.
+    func firstOwedReadReceipt(peer: String) -> String? {
+        history[peer]?.first { $0.readReceiptOwed == true && $0.messageId != nil }?.messageId
+    }
+
+    func clearOwedReadReceipt(_ messageId: String, peer: String) {
+        guard var entries = history[peer] else { return }
+        for i in entries.indices where entries[i].messageId == messageId { entries[i].readReceiptOwed = nil }
+        history[peer] = entries
     }
 
     /// Moves everything filed under `source` into `target`, merged as
@@ -395,17 +460,21 @@ final class HistoryStore {
 
     // Marks a message entry as having transited the cloud relay. Called once
     // the Worker has *confirmed* an outgoing message was stored (see
-    // MessagingService.markRelayStored). Scans every bucket rather than
+    // MessagingService.showOnRelay). Scans every bucket rather than
     // taking a conversation id — an outgoing message's bucket is known at send time,
     // but retries of a failed store (fired from the relay-outbox retry loop,
     // which only knows the messageId) need to find it without re-resolving
     // the conversation from state that may have changed since it was queued.
-    func markRelayDelivery(messageId: String) {
+    //
+    // `stored` is false once that copy has expired unconfirmed: the message is
+    // simply queued again, and must not go on saying "via relay".
+    func markRelayDelivery(messageId: String, stored: Bool = true) {
+        let path = stored ? "relay" : nil
         for (ip, entries) in history {
             guard let idx = entries.firstIndex(where: { $0.messageId == messageId }) else { continue }
-            if entries[idx].deliveryPath != "relay" {
+            if entries[idx].deliveryPath != path {
                 var updated = entries
-                updated[idx].deliveryPath = "relay"
+                updated[idx].deliveryPath = path
                 history[ip] = updated
             }
             return
@@ -498,6 +567,9 @@ final class HistoryStore {
     ///
     /// Attachments and already-deleted messages are never editable —
     /// `__FILE__:` text is a local path, not a body the peer can replace.
+    ///
+    /// Edits can arrive out of order: one waits in the relay mailbox while a
+    /// later one is written over the LAN. Only a newer edit replaces an older.
     @discardableResult
     func applyEdit(messageId: String,
                    peer: String,
@@ -513,6 +585,7 @@ final class HistoryStore {
             if e.incoming != requireIncoming { continue }
             if e.deleted { continue }
             if e.text.hasPrefix("__FILE__:") { continue }
+            guard editedAt.isFinite, editedAt > (e.editedAt ?? -.infinity) else { continue }
             entries[i].text = newText
             entries[i].edited = true
             entries[i].editedAt = editedAt
@@ -530,14 +603,15 @@ final class HistoryStore {
     func removeEntry(matching entry: MessageEntry, peer: String) {
         guard var entries = history[peer] else { return }
         guard let idx = entries.firstIndex(where: { MessageEntry.sameEntry($0, entry) }) else { return }
-        entries.remove(at: idx)
+        rememberDelivered([entries.remove(at: idx)], peer: peer)
         history[peer] = entries
         save()
     }
 
     // Drops all messages for a conversation. Caller persists via save().
     func delete(peer: String) {
-        history.removeValue(forKey: peer)
+        guard let removed = history.removeValue(forKey: peer) else { return }
+        rememberDelivered(removed, peer: peer)
     }
 
     // Keeps the first occurrence of each messageId; entries with no messageId

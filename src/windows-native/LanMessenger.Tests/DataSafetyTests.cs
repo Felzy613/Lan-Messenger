@@ -260,6 +260,19 @@ public sealed class DataSafetyTests
     }
 
     [TestMethod]
+    public void OneBadQueuedEditCostsOnlyThatEdit()
+    {
+        const string good = """{"record_id":"r1","peer_public_key_b64":"AAAA","op":"delete","target":"m1","at":1}""";
+        var json = $$"""{"username":"Dave","pending_controls":[{{good}},{"record_id":7},null]}""";
+        File.WriteAllText(ConfigPath, json);
+        Assert.AreEqual("r1", OpenConfig().Config.PendingControls.Single().RecordId);
+        Assert.AreEqual(json, File.ReadAllText(Kept("config.json").Single()));
+
+        File.WriteAllText(ConfigPath, """{"username":"Dave","pending_controls":null}""");
+        Assert.AreEqual(0, OpenConfig().Config.PendingControls.Count);
+    }
+
+    [TestMethod]
     public void CopiesOfUnreadableFilesAreLimited()
     {
         for (var i = 0; i < 9; i++)
@@ -369,8 +382,9 @@ public sealed class DataSafetyTests
         {
             store.Save();
             Assert.IsFalse(store.Flush(TimeSpan.FromSeconds(5)));
+            Assert.IsFalse(store.WhenSavedAsync().Result, "the relay's copy of a message is deleted on this answer");
         }
-        Assert.IsTrue(store.Flush(TimeSpan.FromSeconds(5)));
+        Assert.IsTrue(store.WhenSavedAsync().Result);
         Assert.AreEqual("kept", OpenHistory(keys).Entries("ip:1").Single().Text);
     }
 

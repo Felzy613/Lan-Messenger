@@ -15,6 +15,7 @@ struct SettingsView: View {
         ConfigStore.shared.config.remoteDesktopMode.isEnabled
     @State private var relayEnabled = ConfigStore.shared.config.relayEnabled
     @State private var relayWorkerURL = ConfigStore.shared.config.relayWorkerURL
+    @State private var showRelayProblem = false
     @State private var loginItemStatusText = ""
     @State private var loginItemNeedsApproval = false
     @State private var updateStatus = ""
@@ -151,6 +152,11 @@ struct SettingsView: View {
                     if relayEnabled {
                         TextField("Worker URL", text: $relayWorkerURL,
                                   prompt: Text("https://your-worker.workers.dev"))
+                        if let relayProblem {
+                            Text(relayProblem.message)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.red)
+                        }
                     }
                 }
 
@@ -218,7 +224,10 @@ struct SettingsView: View {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { save(); dismiss() }
+                    Button("Save") {
+                        // The relay section may be scrolled out of sight.
+                        if relayProblem != nil { showRelayProblem = true } else { save(); dismiss() }
+                    }
                         .buttonStyle(.borderedProminent)
                         .tint(Theme.accent)
                 }
@@ -226,6 +235,16 @@ struct SettingsView: View {
         }
         .frame(minWidth: 460, minHeight: 500)
         .onAppear { refreshLoginItemStatus() }
+        .alert("Cloud relay address", isPresented: $showRelayProblem) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text("\(relayProblem?.message ?? "")\n\nCorrect it, clear it, or turn the cloud relay off to save.")
+        }
+    }
+
+    /// Only while the relay is on: with it off the field is not even shown.
+    private var relayProblem: RelayEndpoint.Problem? {
+        relayEnabled ? RelayEndpoint.problem(relayWorkerURL) : nil
     }
 
     private func applyLoginItem(enabled: Bool) {
@@ -397,7 +416,9 @@ struct SettingsView: View {
         ConfigStore.shared.config.hideFromDock = hideFromDock
         ConfigStore.shared.config.remoteDesktopMode = remoteDesktopEnabled ? .on : .off
         ConfigStore.shared.config.relayEnabled = relayEnabled
-        ConfigStore.shared.config.relayWorkerURL = relayWorkerURL.trimmingCharacters(in: .whitespaces)
+        if RelayEndpoint.problem(relayWorkerURL) == nil {
+            ConfigStore.shared.config.relayWorkerURL = relayWorkerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         ConfigStore.shared.save()
         model.applyDockPolicy()
     }

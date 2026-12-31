@@ -371,6 +371,7 @@ final class AppModel: ObservableObject {
         NotificationService.shared.requestAuthorization()
         removeOwnContact()
         migrateConversationLists()
+        MessagingService.shared.resumeOutbox()
         loadHistory()
         restoreOutgoingFiles()
         removeUnfinishedFiles()
@@ -770,8 +771,7 @@ final class AppModel: ObservableObject {
         adoptRelayPlaceholder(forKey: publicKeyB64)
         refreshConversations()
         // Deliver any queued messages and files for this peer.
-        MessagingService.shared.deliverPending(toPeerIP: ip, peerPublicKeyB64: publicKeyB64)
-        FileTransferService.shared.retryQueue(toPeer: publicKeyB64, address: ip)
+        deliverQueued(toPeer: publicKeyB64)
     }
 
     /// A message decrypted under `key` arrived from `ip`, so that device is
@@ -796,10 +796,9 @@ final class AppModel: ObservableObject {
             info.presence = .online
             peers[key] = info
             if wasOffline { refreshConversations() }
-            if moved {
-                MessagingService.shared.deliverPending(toPeerIP: ip, peerPublicKeyB64: key)
-                FileTransferService.shared.retryQueue(toPeer: key, address: ip)
-            }
+            // Always, not only for a new address: when its beacons do not reach
+            // us, hearing from the peer is the only chance its queue gets.
+            deliverQueued(toPeer: key)
             return
         }
         NetLogger.peer(event: "address", peer: ip, publicKey: key,
@@ -809,6 +808,14 @@ final class AppModel: ObservableObject {
         peers[key] = PeerInfo(ip: ip, username: sender, port: 54232, publicKeyB64: key,
                               lastSeen: Date(), presence: .online, knownIPs: [ip], caps: [])
         refreshConversations()
+        deliverQueued(toPeer: key)
+    }
+
+    /// Sends whatever is waiting for a peer that has just been heard from.
+    private func deliverQueued(toPeer key: String) {
+        MessagingService.shared.deliverPending(toPeer: key)
+        let address = liveAddress(forPeer: key)
+        if !address.isEmpty { FileTransferService.shared.retryQueue(toPeer: key, address: address) }
     }
 
     /// Where the device with identity key `key` can be reached right now, or
@@ -1020,15 +1027,22 @@ final class AppModel: ObservableObject {
             .joined(separator: " ")
     }
 
-    private func touchPeer(publicKeyB64: String) {
+    /// `ip` is where the packet came from, one of the peer's known addresses.
+    private func touchPeer(publicKeyB64: String, ip: String) {
         guard var info = peers[publicKeyB64] else { return }
         let wasOffline = info.presence == .offline
+        // It is back, and here. The address it was last at may have been given
+        // to another device while it was away.
+        if wasOffline { info.ip = ip }
         info.lastSeen = Date()
         info.presence = .online
         peers[publicKeyB64] = info
         // Any inbound TCP traffic proves the peer is back — surface it at once
         // rather than waiting for the next discovery beacon.
-        if wasOffline { refreshConversations() }
+        if wasOffline {
+            refreshConversations()
+            deliverQueued(toPeer: publicKeyB64)
+        }
     }
 
     // Trigger a manual UDP discovery broadcast.
@@ -1049,20 +1063,9 @@ final class AppModel: ObservableObject {
             NetLogger.warn("Send", "conversation \(peer) has no identity key — not sending")
             return
         }
-        let address = liveAddress(forPeer: peer)
-        // Relay is ONLY used when the peer is confirmed offline. If the peer is
-        // currently online and TCP fails, that is a transient error — queue locally
-        // but do not upload to the cloud relay to avoid spurious relay deliveries.
-        let peerIsOnline = !address.isEmpty
-        let relayHash: String? = peerIsOnline ? nil : relayIdHash(forPeerKey: peer)
-        NetLogger.info("Send", "routing msgId for peer=\(peer.prefix(8)) online=\(peerIsOnline) relay=\(relayHash != nil ? "yes" : "no")")
-        MessagingService.shared.sendText(
-            text,
-            toPeerIP: address,
-            peerPublicKeyB64: peer,
-            peerRelayIdHash: relayHash,
-            replyTo: replyTo
-        )
+        // Where it goes, LAN or relay, is decided when it is actually written:
+        // see `MessagingService.route`.
+        MessagingService.shared.sendText(text, toPeer: peer, replyTo: replyTo)
     }
 
     func sendTyping(_ active: Bool, toPeer peer: String) {
@@ -1073,15 +1076,12 @@ final class AppModel: ObservableObject {
 
     func markConversationRead(peer: String) {
         guard var entries = messages[peer] else { return }
-        // A legacy thread has nobody to tell; its messages are still read.
-        let address = liveAddress(forPeer: peer)
+        var read: [String] = []
         var changed = false
         for i in entries.indices where entries[i].incoming && !entries[i].readReceiptSent {
             // Send read_receipt for any entry that has a stable ID (text messages
             // and file entries that carry a transfer_id as their messageId).
-            if let id = entries[i].messageId, !address.isEmpty {
-                MessagingService.shared.sendReceipt(type: "read_receipt", messageId: id, toPeerIP: address)
-            }
+            if let id = entries[i].messageId { read.append(id) }
             entries[i].readReceiptSent = true
             changed = true
         }
@@ -1091,6 +1091,8 @@ final class AppModel: ObservableObject {
             // that have no messageId — markReadReceiptSent alone misses those.
             HistoryStore.shared.markAllIncomingRead(forPeer: peer)
             HistoryStore.shared.save()
+            // A legacy thread has nobody to tell; its messages are still read.
+            MessagingService.shared.sendReadReceipts(read, toPeer: peer)
             refreshConversations()
         }
     }
@@ -1125,14 +1127,7 @@ final class AppModel: ObservableObject {
                 }
                 messages[peer] = entries
             }
-            // An empty address fails the LAN write at once and goes straight
-            // to the relay control record.
-            MessagingService.shared.sendDeleteMessage(
-                messageId: messageId,
-                toPeerIP: liveAddress(forPeer: peer),
-                peerPublicKeyB64: peer,
-                peerRelayIdHash: relayIdHash(forPeerKey: peer)
-            )
+            MessagingService.shared.sendDeleteMessage(messageId: messageId, toPeer: peer)
             refreshConversations()
         } else {
             HistoryStore.shared.removeEntry(matching: entry, peer: peer)
@@ -1170,7 +1165,9 @@ final class AppModel: ObservableObject {
         // user didn't ask for.
         guard trimmed != entry.text else { return true }
 
-        let editedAt = Date().timeIntervalSince1970
+        // Later than the last edit even if the clock has been set back since:
+        // both sides keep the newer of two edits.
+        let editedAt = max(Date().timeIntervalSince1970, (entry.editedAt ?? 0) + 0.001)
         guard HistoryStore.shared.applyEdit(
             messageId: messageId,
             peer: peer,
@@ -1188,29 +1185,15 @@ final class AppModel: ObservableObject {
             messages[peer] = entries
         }
 
-        // An offline peer still gets it: the queued-message rewrite inside
-        // sendEditMessage, and the relay control record when the LAN write
-        // fails — which an empty address does at once.
+        // An offline peer still gets it, through the relay or when it is back.
         MessagingService.shared.sendEditMessage(
-            messageId: messageId,
-            newText: trimmed,
-            toPeerIP: liveAddress(forPeer: peer),
-            peerPublicKeyB64: peer,
-            peerRelayIdHash: relayIdHash(forPeerKey: peer),
-            editedAt: editedAt
-        )
+            messageId: messageId, newText: trimmed, toPeer: peer, editedAt: editedAt)
         refreshConversations()
         return true
     }
 
     /// The peer's relay mailbox address, from the live session cache or the
     /// saved contact.
-    ///
-    /// Unlike `sendMessage`, this is not gated on the peer being offline. A new
-    /// message that fails a TCP write stays in the pending queue and retries;
-    /// an edit or delete has no queue, so it is simply lost if the one write
-    /// fails. Both operations are idempotent, so a relay copy that turns out to
-    /// be redundant costs nothing.
     private func relayIdHash(forPeerKey key: String) -> String? {
         peerRelayIdHashes[key]
             ?? ConfigStore.shared.config.contacts.first(where: { $0.publicKeyB64 == key })?.relayIdHash
@@ -1223,32 +1206,19 @@ final class AppModel: ObservableObject {
     /// back online (and uploaded queued messages to the Worker after we missed
     /// the LAN window) deliver promptly without requiring a restart.
     private func startRelayPolling() {
+        if ConfigStore.shared.config.relayEnabled,
+           let problem = RelayEndpoint.problem(ConfigStore.shared.config.relayWorkerURL) {
+            // Settings refuses such an address now, but an older version saved it.
+            NetLogger.warn("Relay", "relay is off: \(problem.message)")
+        }
         fetchRelayMessages(reason: "startup")
-        retryRelayOutbox()
+        MessagingService.shared.pumpRelay()
         relayPollTimer?.invalidate()
         relayPollTimer = Timer.scheduledTimer(withTimeInterval: relayPollInterval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.fetchRelayMessages(reason: "poll")
-                self?.retryRelayOutbox()
+                MessagingService.shared.pumpRelay()
             }
-        }
-    }
-
-    /// Retries the cloud-relay upload for any locally-queued message whose
-    /// store was never confirmed by the Worker (transient failure, cold
-    /// start, a momentarily full inbox, etc). Runs on the same cadence as
-    /// the inbox poll so a message that failed to upload isn't stuck relying
-    /// solely on both peers later being on the LAN simultaneously.
-    private func retryRelayOutbox() {
-        let unconfirmed = ConfigStore.shared.config.pendingMessages.filter { !$0.relayStored }
-        guard !unconfirmed.isEmpty else { return }
-        for msg in unconfirmed {
-            // Same relay-hash resolution as sendMessage: prefer the live
-            // session cache, fall back to the contact's persisted hash.
-            let hash = peerRelayIdHashes[msg.peerPublicKeyB64]
-                ?? ConfigStore.shared.config.contacts.first(where: { $0.publicKeyB64 == msg.peerPublicKeyB64 })?.relayIdHash
-            guard let hash, !hash.isEmpty else { continue }
-            MessagingService.shared.retryRelayStore(messageId: msg.messageId, peerRelayIdHash: hash)
         }
     }
 
@@ -1264,10 +1234,12 @@ final class AppModel: ObservableObject {
         NetLogger.info("Relay", "fetch start reason=\(reason)")
         Task { [weak self] in
             guard let self else { return }
-            let msgs = await RelayClient.shared.fetchPending()
+            let fetched = await RelayClient.shared.fetchPending()
+            let msgs = fetched.messages
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.relayFetchInFlight = false
+                MessagingService.shared.discardRelayRecords(fetched.malformed)
                 guard !msgs.isEmpty else {
                     NetLogger.info("Relay", "fetch done reason=\(reason) — no pending messages")
                     return
@@ -1464,7 +1436,8 @@ final class AppModel: ObservableObject {
         ConfigStore.shared.config.contacts.append(ContactConfig(
             publicKeyB64: peer.publicKeyB64,
             username: displayName,
-            lastIP: peer.ip
+            lastIP: peer.ip,
+            relayIdHash: peerRelayIdHashes[peer.publicKeyB64]
         ))
         ConfigStore.shared.save()
         refreshConversations()
@@ -1550,6 +1523,10 @@ final class AppModel: ObservableObject {
         coordinator.delegate = self
 
         MessagingService.shared.coordinator = coordinator
+        MessagingService.shared.route = { [weak self] key in
+            .init(address: self?.liveAddress(forPeer: key) ?? "",
+                  relayIdHash: self?.relayIdHash(forPeerKey: key))
+        }
         MessagingService.shared.isBoundAddress = { [weak self] key, ip in
             self?.isBoundAddress(key: key, ip: ip) ?? false
         }
@@ -1585,15 +1562,13 @@ final class AppModel: ObservableObject {
                 self.messages[peer] = entries
             }
         }
-        MessagingService.shared.onDeliveryPathUpdate = { [weak self] msgId in
+        MessagingService.shared.onDeliveryPathUpdate = { [weak self] msgId, onRelay in
             guard let self else { return }
-            // The message's conversation isn't known to the caller (a relay
-            // outbox retry only has the messageId), so scan for it, mirroring
-            // HistoryStore.markRelayDelivery.
+            // Scanned for by id, mirroring HistoryStore.markRelayDelivery.
             for (peer, entries) in self.messages {
                 guard let idx = entries.firstIndex(where: { $0.messageId == msgId }) else { continue }
                 var updated = entries
-                updated[idx].deliveryPath = "relay"
+                updated[idx].deliveryPath = onRelay ? "relay" : nil
                 self.messages[peer] = updated
                 break
             }
@@ -1707,7 +1682,7 @@ extension AppModel: NetworkCoordinatorDelegate {
         // from the new address decrypts.
         if packet.refreshesPresence, let key = packet.senderPublicKeyB64,
            isBoundAddress(key: key, ip: packet.senderIP) {
-            touchPeer(publicKeyB64: key)
+            touchPeer(publicKeyB64: key, ip: packet.senderIP)
         }
         switch packet {
         case .text, .typing, .receipt, .delete, .edit:
@@ -1716,7 +1691,8 @@ extension AppModel: NetworkCoordinatorDelegate {
             FileTransferService.shared.handlePacket(packet)
         case .discovery(let pkt, let ip):
             upsertPeer(ip: ip, username: pkt.username, port: pkt.port,
-                       publicKeyB64: pkt.publicKeyB64, advertisedIPs: pkt.ips)
+                       publicKeyB64: pkt.publicKeyB64, relayIdHash: pkt.relayIdHash,
+                       advertisedIPs: pkt.ips, caps: pkt.caps ?? [])
         case .remoteInvite, .remoteAccept, .remoteDecline, .remoteEnd:
             RemoteDesktopService.shared.handleControlPacket(packet)
         case .mediaAttach:

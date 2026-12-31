@@ -77,15 +77,15 @@ final class RelayControlTests: XCTestCase {
         let a = RelayControlEnvelope.newRecordId()
         let b = RelayControlEnvelope.newRecordId()
         XCTAssertNotEqual(a, b)
-        XCTAssertTrue(RelayControlEnvelope.isMessageId(a), "record id must be a valid message_id: \(a)")
+        XCTAssertTrue(WireID.isValid(a), "record id must be a valid message_id: \(a)")
         XCTAssertEqual(a.count, 32)
     }
 
     func testIsMessageIdMatchesProtocolForm() {
-        XCTAssertTrue(RelayControlEnvelope.isMessageId("a3f1b2c4d5e6f7a8b9c0d1e2f3a4b5c6"))
-        XCTAssertFalse(RelayControlEnvelope.isMessageId("A3F1B2C4D5E6F7A8B9C0D1E2F3A4B5C6"), "must be lowercase")
-        XCTAssertFalse(RelayControlEnvelope.isMessageId("a3f1b2c4-d5e6-f7a8-b9c0-d1e2f3a4b5c6"), "no dashes")
-        XCTAssertFalse(RelayControlEnvelope.isMessageId("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), "must be hex")
+        XCTAssertTrue(WireID.isValid("a3f1b2c4d5e6f7a8b9c0d1e2f3a4b5c6"))
+        XCTAssertFalse(WireID.isValid("A3F1B2C4D5E6F7A8B9C0D1E2F3A4B5C6"), "must be lowercase")
+        XCTAssertFalse(WireID.isValid("a3f1b2c4-d5e6-f7a8-b9c0-d1e2f3a4b5c6"), "no dashes")
+        XCTAssertFalse(WireID.isValid("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), "must be hex")
     }
 }
 

@@ -208,6 +208,14 @@ final class DataSafetyTests: XCTestCase {
         XCTAssertEqual(kept("config.json").count, 1, "the cleaned file was saved, so there is nothing left to keep")
     }
 
+    func testOneBadQueuedEditCostsOnlyThatEdit() throws {
+        let good = #"{"record_id":"r1","peer_public_key_b64":"AAAA","op":"delete","target":"m1","at":1,"relay_stored":false}"#
+        let json = #"{"username":"Dave","pending_controls":[\#(good),{"record_id":7},null]}"#
+        try Data(json.utf8).write(to: configURL)
+        XCTAssertEqual(openConfig().config.pendingControls.map(\.recordId), ["r1"])
+        XCTAssertEqual(try Data(contentsOf: kept("config.json")[0]), Data(json.utf8))
+    }
+
     func testCopiesOfUnreadableFilesAreLimited() throws {
         for i in 0..<9 {
             try Data("damaged \(i)".utf8).write(to: configURL)
@@ -265,6 +273,22 @@ final class DataSafetyTests: XCTestCase {
         store.save()
         XCTAssertTrue(store.flush(timeout: 5))
         XCTAssertEqual(try Data(contentsOf: kept("history.enc")[0]), original)
+    }
+
+    /// The relay's copy of a message is deleted on this answer.
+    func testAFailedSaveIsNotReportedAsSaved() async throws {
+        let store = openHistory(KeyManager(storage: FakeKeyStorage()))
+        func saved() async -> Bool {
+            await withCheckedContinuation { answer in store.afterPendingSaves { answer.resume(returning: $0) } }
+        }
+        store.append(entry: entry("kept"), forPeer: "ip:1")
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        store.save()
+        let whileFull = await saved()
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        XCTAssertFalse(whileFull)
+        let afterwards = await saved()
+        XCTAssertTrue(afterwards, "what could not be written is tried again")
     }
 
     func testNothingIsLoadedOrSavedWithoutTheKey() throws {
