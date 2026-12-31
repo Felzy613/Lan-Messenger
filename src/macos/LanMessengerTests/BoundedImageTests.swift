@@ -112,9 +112,17 @@ final class BoundedImageTests: XCTestCase {
     private func blankPNG(side: Int) throws -> Data {
         func bigEndian(_ value: UInt32) -> Data { withUnsafeBytes(of: value.bigEndian) { Data($0) } }
         func crc32(_ data: Data) -> UInt32 {
-            ~data.reduce(~UInt32(0)) { crc, byte in
-                (0..<8).reduce(crc ^ UInt32(byte)) { c, _ in c & 1 == 1 ? (c >> 1) ^ 0xEDB8_8320 : c >> 1 }
+            // Plain loops: Swift 6.3, which CI uses, gives up on the closures.
+            var crc = ~UInt32(0)
+            for byte in data {
+                crc ^= UInt32(byte)
+                for _ in 0..<8 {
+                    let carry = crc & 1
+                    crc >>= 1
+                    if carry == 1 { crc ^= 0xEDB8_8320 }
+                }
             }
+            return ~crc
         }
         func chunk(_ name: String, _ body: Data) -> Data {
             let named = Data(name.utf8) + body
