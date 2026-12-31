@@ -136,37 +136,6 @@ final class NetworkCoordinator: NSObject {
         }
     }
 
-    /// Opens a connection, writes one JSON frame, and hands back the still-open
-    /// descriptor for the caller to adopt.
-    ///
-    /// This is the initiator's half of the media upgrade, and the reason it
-    /// cannot use `send(frame:)`: that closes the socket, which is precisely
-    /// what must not happen here. The frame is a `media_attach`, and everything
-    /// after it on this descriptor is binary media framing.
-    ///
-    /// Returns -1 on failure, with nothing left open. The caller owns the
-    /// descriptor on success and must close it if it then declines to use it.
-    func attachOutbound(toIP ip: String, port: Int = 54232, frame: Data) -> Int32 {
-        guard let socket = openSocket(ip: ip, port: port) else { return -1 }
-
-        var sent = 0
-        let ok = frame.withUnsafeBytes { ptr -> Bool in
-            guard let base = ptr.baseAddress else { return false }
-            while sent < frame.count {
-                let n = Darwin.send(socket, base.advanced(by: sent), frame.count - sent, 0)
-                if n <= 0 { return false }
-                sent += n
-            }
-            return true
-        }
-        guard ok else {
-            Darwin.close(socket)
-            NetLogger.remote(event: "error", peer: ip, reason: "media_attach write failed")
-            return -1
-        }
-        return socket
-    }
-
     func send(frames: [Data], toIP: String, port: Int = 54232) {
         for frame in frames { send(frame: frame, toIP: toIP, port: port) }
     }
@@ -204,7 +173,7 @@ final class NetworkCoordinator: NSObject {
     /// nothing could reach it until it was restarted.
     func startTCPListener() {
         running = true
-        if let fd = createListenerSocket() {
+        if let fd = Self.createListenerSocket(port: tcpPort, address: listenAddress) {
             listenerSocket = fd
             NetLogger.info("Net", "TCP listener bound on 0.0.0.0:\(tcpPort)")
         } else {
@@ -224,7 +193,7 @@ final class NetworkCoordinator: NSObject {
         min(0.5 * pow(2, Double(attempt - 1)), 15)
     }
 
-    private func createListenerSocket(quietly: Bool = false) -> Int32? {
+    static func createListenerSocket(port: UInt16, address: in_addr_t = INADDR_ANY, quietly: Bool = false) -> Int32? {
         func report(_ call: String) {
             guard !quietly else { return }
             NetLogger.error("Net", "listener \(call) failed: \(String(cString: strerror(errno)))")
@@ -235,13 +204,16 @@ final class NetworkCoordinator: NSObject {
             return nil
         }
 
+        // Every connection accepted on this socket inherits it.
+        SocketOptions.suppressSigpipe(fd)
+
         var enable: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enable, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = tcpPort.bigEndian
-        addr.sin_addr.s_addr = listenAddress
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = address
         let bindResult = withUnsafePointer(to: &addr) { ptr -> Int32 in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                 Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
@@ -273,7 +245,8 @@ final class NetworkCoordinator: NSObject {
                     guard self.running else { break }
                     // The first failures say why; after that, about every five minutes.
                     let quietly = bindAttempts > 3 && bindAttempts % 20 != 0
-                    guard let fd = self.createListenerSocket(quietly: quietly) else { continue }
+                    guard let fd = Self.createListenerSocket(
+                        port: self.tcpPort, address: self.listenAddress, quietly: quietly) else { continue }
                     self.listenerSocket = fd
                     NetLogger.info("Net", "TCP listener bound on 0.0.0.0:\(self.tcpPort) after \(bindAttempts) more attempt(s)")
                     bindAttempts = 0
@@ -357,6 +330,7 @@ final class NetworkCoordinator: NSObject {
         var tv = timeval(tv_sec: 30, tv_usec: 0)
         setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
+        var fileTransfers: [String] = []
         var reportedInvalid = false
         while let frameData = recvFrame(socket: socket, slot: slot) {
             inbound.frameArrived(on: slot)
@@ -389,10 +363,20 @@ final class NetworkCoordinator: NSObject {
                 return
 
             case .success(let pkt):
+                if case .fileStart(let start, _) = pkt { fileTransfers.append(start.transferId) }
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.delegate?.coordinator(self, didReceivePacket: pkt)
                 }
+            }
+        }
+
+        // However the loop ended: closed, reset, timed out or unreadable.
+        // Queued behind the packets above, so a file that did arrive whole
+        // is finished by the time this is looked at.
+        if !fileTransfers.isEmpty {
+            DispatchQueue.main.async {
+                FileTransferService.shared.connectionEnded(from: fromIP, transferIds: fileTransfers)
             }
         }
     }
@@ -438,6 +422,7 @@ final class NetworkCoordinator: NSObject {
         guard let port = UInt16(exactly: port) else { return nil }
         let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else { return nil }
+        SocketOptions.suppressSigpipe(fd)
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian

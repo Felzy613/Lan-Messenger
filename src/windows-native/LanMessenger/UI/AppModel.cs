@@ -133,6 +133,9 @@ public sealed partial class AppModel : ObservableObject
     // reload previously depended on).
     public event Action<string>? MessageDeliveryPathUpdated;
 
+    /// A file is being sent again under a new id (peer, old id, new id).
+    public event Action<string, string, string>? MessageRenamed;
+
     public readonly NetworkCoordinator Coordinator = new();
     private DispatcherQueue _dq;
     private DispatcherTimer? _peerTimeoutTimer;
@@ -467,6 +470,8 @@ public sealed partial class AppModel : ObservableObject
         NotificationService.Shared.Register();
         MigrateConversationLists();
         LoadHistory();
+        RestoreOutgoingFiles();
+        RemoveUnfinishedFiles();
         StartPeerTimeoutTimer();
         ScheduleAutoUpdateCheck();
         StartRelayPolling();
@@ -645,7 +650,7 @@ public sealed partial class AppModel : ObservableObject
                 // "Queued" until the peer bounced; now the next beacon retries
                 // it. Both calls self-throttle and are no-ops with empty queues.
                 MessagingService.Shared.DeliverPending(ip, publicKeyB64);
-                DeliverPendingFiles(publicKeyB64, ip);
+                FileTransferService.Shared.RetryQueue(publicKeyB64, ip);
                 return;
             }
             // IP changed — fall through to replace the entry below.
@@ -675,7 +680,7 @@ public sealed partial class AppModel : ObservableObject
         AdoptRelayPlaceholder(publicKeyB64);
         RefreshConversations();
         MessagingService.Shared.DeliverPending(ip, publicKeyB64);
-        DeliverPendingFiles(publicKeyB64, ip);
+        FileTransferService.Shared.RetryQueue(publicKeyB64, ip);
     }
 
     /// <summary>
@@ -717,7 +722,7 @@ public sealed partial class AppModel : ObservableObject
             if (moved)
             {
                 MessagingService.Shared.DeliverPending(ip, key);
-                DeliverPendingFiles(key, ip);
+                FileTransferService.Shared.RetryQueue(key, ip);
             }
             return;
         }
@@ -1122,6 +1127,9 @@ public sealed partial class AppModel : ObservableObject
     // for me" removes the entry from the local history only — no packet is sent.
     public void DeleteMessage(MessageEntry entry, string peer, bool forEveryone)
     {
+        // A file that has not gone out yet must not still go out afterwards.
+        if (!entry.Incoming && entry.MessageId is { } id) FileTransferService.Shared.CancelOutgoing(id);
+
         if (forEveryone)
         {
             if (entry.Incoming || string.IsNullOrEmpty(entry.MessageId)) return;
@@ -1241,15 +1249,11 @@ public sealed partial class AppModel : ObservableObject
         _peerRelayIdHashes.GetValueOrDefault(key)
         ?? ConfigStore.Shared.Config.Contacts.FirstOrDefault(c => c.PublicKeyB64 == key)?.RelayIdHash;
 
-    // Queue or send a file. If the peer is offline, the path is persisted in
-    // config and retried whenever the peer comes back online.
+    // Queue a file. It is sent at once if the peer is online, and otherwise when
+    // they next are. Every attachment route ends here: picker, drop, paste and
+    // screenshot. Returns false when it cannot be sent, which its bubble says.
     public bool SendFile(string filePath, string peer)
     {
-        if (!File.Exists(filePath))
-        {
-            LanLogger.Warn("Attachment", $"Cannot send missing file: {filePath}");
-            return false;
-        }
         // The conversation id is the key — there is no longer a window, right
         // after startup, in which a thread is known but its key is not. A legacy
         // thread has none and cannot be sent to.
@@ -1258,67 +1262,100 @@ public sealed partial class AppModel : ObservableObject
             LanLogger.Warn("Attachment", $"conversation {peer} has no identity key — not sending \"{Path.GetFileName(filePath)}\"");
             return false;
         }
-        var publicKey = peer;
 
-        // Stream immediately only when the peer is actually online. Offline peers
-        // stay in the dict (presence is explicit), so test IsOnline rather than
-        // mere existence — otherwise the file would skip the persisted queue.
-        var address = LiveAddress(peer);
-        if (address.Length > 0)
-        {
-            FileTransferService.Shared.Enqueue(filePath, peer, address);
-            return true;
-        }
-
-        // Offline: persist for later, add a "Queued" outgoing bubble so the user sees the file.
-        var username = ConfigStore.Shared.Config.Contacts.FirstOrDefault(c => c.PublicKeyB64 == publicKey)?.Username ?? "Unknown";
-        ConfigStore.Shared.Config.PendingFiles.Add(new PendingFileConfig
-        {
-            FilePath         = filePath,
-            PeerPublicKeyB64 = publicKey,
-            PeerUsername     = username,
-            Timestamp        = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0,
-        });
-        ConfigStore.Shared.Save();
-
-        var entry = new MessageEntry
+        // Asked now, not when its turn comes, so that a folder or a file that is
+        // too large says so while the user is still looking.
+        var problem = OutgoingFile.Problem(filePath);
+        var id      = FileTransferStore.NewTransferId();
+        // The one bubble this file gets. Before the queue, whose status changes
+        // look for it.
+        AddFileBubble(new MessageEntry
         {
             Sender = ConfigStore.Shared.Config.Username,
-            Text = $"__FILE__:{filePath}",
+            Text = FileBubbles.Marker + filePath,
             Incoming = false,
             Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0,
-            MessageId = null,
-            Status = "Queued",
+            MessageId = id,
+            Status = problem is null ? MessageStatus.Queued : MessageStatus.Failed,
             ReadReceiptSent = false,
-        };
-        HistoryStore.Shared.Append(entry, peer);
-        HistoryStore.Shared.Save();
-        var msgs = new Dictionary<string, List<MessageEntry>>(Messages);
-        if (!msgs.TryGetValue(peer, out var l)) l = msgs[peer] = [];
-        l.Add(entry);
-        Messages = msgs;
-        RefreshConversations();
+            FileError = problem,
+        }, peer);
+        if (problem is not null)
+        {
+            LanLogger.Warn("Attachment", $"{problem}: {filePath}");
+            return false;
+        }
+
+        var username = ConfigStore.Shared.Config.Contacts.FirstOrDefault(c => c.PublicKeyB64 == peer)?.Username ?? "Unknown";
+        FileTransferService.Shared.Enqueue(filePath, id, peer, username, LiveAddress(peer));
         return true;
     }
 
-    private void DeliverPendingFiles(string peerPublicKeyB64, string peerIP)
+    private void AddFileBubble(MessageEntry entry, string peer)
     {
-        // 1) Re-trigger any in-memory queue that stalled on an earlier failed attempt.
-        FileTransferService.Shared.RetryQueue(peerPublicKeyB64, peerIP);
+        HistoryStore.Shared.Append(entry, peer);
+        HistoryStore.Shared.Save();
+        var msgs = new Dictionary<string, List<MessageEntry>>(Messages);
+        if (!msgs.TryGetValue(peer, out var list)) list = msgs[peer] = [];
+        list.Add(entry);
+        Messages = msgs;
+        RefreshConversations();
+    }
 
-        // 2) Drain the persistent pending-file queue for this peer.
-        var matching = ConfigStore.Shared.Config.PendingFiles
-            .Where(f => f.PeerPublicKeyB64 == peerPublicKeyB64).ToList();
-        if (matching.Count == 0) return;
+    /// <summary>
+    /// Makes one change to a conversation's file bubbles, in the stored history
+    /// and in the list the UI renders from. The two hold the same entries until
+    /// one of them is trimmed, so the second pass often finds nothing left to do.
+    /// </summary>
+    private bool UpdateFileBubbles(string peer, Func<List<MessageEntry>, bool> change)
+    {
+        var stored = change(HistoryStore.Shared.Entries(peer));
+        if (stored) HistoryStore.Shared.Save();
+        return (Messages.TryGetValue(peer, out var list) && change(list)) || stored;
+    }
 
-        foreach (var item in matching)
+    /// <summary>
+    /// Matches the saved queue with its bubbles after a restart. A file that was
+    /// on its way when the app quit is waiting again, and one queued by a version
+    /// that gave files no id (2.2.5 and earlier) gets one.
+    /// </summary>
+    private void RestoreOutgoingFiles()
+    {
+        foreach (var item in ConfigStore.Shared.Config.PendingFiles.Where(f => PeerId.IsKey(f.PeerPublicKeyB64)))
         {
-            if (!File.Exists(item.FilePath)) continue;
-            FileTransferService.Shared.Enqueue(item.FilePath, peerPublicKeyB64, peerIP);
+            var peer = item.PeerPublicKeyB64;
+            if (item.TransferId is { } known)
+            {
+                UpdateFileBubbles(peer, l => FileBubbles.SetStatus(l, known, MessageStatus.Queued));
+                continue;
+            }
+            var id = item.TransferId = FileTransferStore.NewTransferId();
+            ConfigStore.Shared.Save();
+            if (!UpdateFileBubbles(peer, l => FileBubbles.Adopt(l, item.FilePath, id)))
+                AddFileBubble(new MessageEntry
+                {
+                    Sender = ConfigStore.Shared.Config.Username, Text = FileBubbles.Marker + item.FilePath,
+                    Incoming = false, Timestamp = item.Timestamp, MessageId = id, Status = MessageStatus.Queued,
+                }, peer);
         }
+    }
 
-        ConfigStore.Shared.Config.PendingFiles.RemoveAll(f => f.PeerPublicKeyB64 == peerPublicKeyB64);
-        ConfigStore.Shared.Save();
+    /// <summary>
+    /// Clears out what a quit or a crash in the middle of a transfer left in the
+    /// inbox.
+    /// </summary>
+    private void RemoveUnfinishedFiles()
+    {
+        var inbox = ConfigStore.Shared.InboxDirectory;
+        _ = Task.Run(() =>
+        {
+            var files = FileTransferStore.UnfinishedFiles(inbox);
+            if (files.Count == 0) return;
+            _dq?.TryEnqueue(() => FileTransferStore.Shared.RemoveUnfinished(files,
+                Messages.Values.SelectMany(l => l)
+                    .Where(e => e.Incoming && e.Text.StartsWith(FileBubbles.Marker, StringComparison.Ordinal))
+                    .Select(e => Path.GetFileName(e.Text)).ToHashSet()));
+        });
     }
 
     // MARK: - Cloud relay
@@ -1691,64 +1728,59 @@ public sealed partial class AppModel : ObservableObject
             ActiveTransfers = updated;
         };
 
-        FileTransferService.Shared.OnError = (peer, _) =>
+        FileTransferService.Shared.OnTransferEnded = peer =>
         {
-            // Clear the in-progress banner so the UI doesn't stay stuck mid-progress
-            // (was previously never wired up — mirrors macOS's onError handler).
+            // Whatever became of the file, or the banner stays up for good.
             var updated = new Dictionary<string, (string, long, long)>(ActiveTransfers);
             updated.Remove(peer);
             ActiveTransfers = updated;
         };
 
-        FileTransferService.Shared.OnComplete = (peer, label, transferId, localPath) =>
+        FileTransferService.Shared.OnOutgoingStatus = (peer, id, status, reason) =>
         {
-            var updated = new Dictionary<string, (string, long, long)>(ActiveTransfers);
-            updated.Remove(peer);
-            ActiveTransfers = updated;
-
-            // Sender side gets a non-null local path — add an outgoing file bubble.
-            if (localPath is null) return;
-            var entry = new MessageEntry
-            {
-                Sender = ConfigStore.Shared.Config.Username,
-                Text = $"__FILE__:{localPath}",
-                Incoming = false,
-                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0,
-                MessageId = transferId,   // stable ID enables receipt matching
-                Status = "Sent", ReadReceiptSent = false,
-            };
-            HistoryStore.Shared.Append(entry, peer);
-            HistoryStore.Shared.Save();
-            var msgs = new Dictionary<string, List<MessageEntry>>(Messages);
-            if (!msgs.TryGetValue(peer, out var l)) l = msgs[peer] = [];
-            l.Add(entry);
-            Messages = msgs;
-            RefreshConversations();
+            if (!UpdateFileBubbles(peer, l => FileBubbles.SetStatus(l, id, status, reason))) return;
+            if (reason is null) MessageStatusUpdated?.Invoke(peer, id, status);
+            else OnPropertyChanged(nameof(Messages));   // the row gains a line of text
         };
 
-        FileTransferService.Shared.OnIncomingFile = (peer, address, sender, transferId, path) =>
+        FileTransferService.Shared.OnOutgoingRenamed = (peer, oldId, newId) =>
         {
+            if (UpdateFileBubbles(peer, l => FileBubbles.Rename(l, oldId, newId)))
+                MessageRenamed?.Invoke(peer, oldId, newId);
+        };
+
+        FileTransferService.Shared.OnIncomingFailed = failure =>
+        {
+            UpdateFileBubbles(failure.Peer, l => FileBubbles.ClearFailedIncoming(l, failure.Filename));
+            AddFileBubble(FileBubbles.FailedIncoming(
+                failure.Filename, failure.Reason, failure.TransferId, failure.Sender,
+                ConfigStore.Shared.InboxDirectory), failure.Peer);
+        };
+
+        FileTransferService.Shared.OnIncomingFile = file =>
+        {
+            var peer = file.Peer;
             // Its chunks decrypted under the key, so the device is at `address`.
-            NotePeerAddress(peer, address, sender);
+            NotePeerAddress(peer, file.Address, file.Sender);
             if (ShouldShowNotification)
-                NotificationService.Shared.ShowFileReceived(peer, sender, Path.GetFileName(path));
-            var entry = new MessageEntry
+                NotificationService.Shared.ShowFileReceived(peer, file.Sender, Path.GetFileName(file.Path));
+            // A file resurfaces a previously-deleted thread the way a text does.
+            if (ConfigStore.Shared.Config.HiddenConversations.Contains(peer))
             {
-                Sender = sender, Text = $"__FILE__:{path}", Incoming = true,
+                ConfigStore.Shared.Config.HiddenConversations.RemoveAll(h => h == peer);
+                ConfigStore.Shared.Save();
+            }
+            UpdateFileBubbles(peer, l => FileBubbles.ClearFailedIncoming(l, file.Filename));
+            AddFileBubble(new MessageEntry
+            {
+                Sender = file.Sender, Text = FileBubbles.Marker + file.Path, Incoming = true,
                 Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0,
-                MessageId = transferId,   // stable ID enables read-receipt matching
+                MessageId = file.TransferId,   // stable ID enables read-receipt matching
                 Status = "", ReadReceiptSent = false,
-            };
-            HistoryStore.Shared.Append(entry, peer);
-            HistoryStore.Shared.Save();
-            var updated = new Dictionary<string, List<MessageEntry>>(Messages);
-            if (!updated.TryGetValue(peer, out var list)) list = updated[peer] = [];
-            list.Add(entry);
-            Messages = updated;
-            RefreshConversations();
+            }, peer);
             // Notify the sender that the file was delivered (→ two grey checks),
             // over the connection's own address: it just came from there.
-            MessagingService.Shared.SendReceipt("sent_receipt", transferId, address);
+            MessagingService.Shared.SendReceipt("sent_receipt", file.TransferId, file.Address);
         };
     }
 

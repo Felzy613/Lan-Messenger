@@ -68,6 +68,8 @@ final class SocketMediaLink: MediaLink {
         self.fd = descriptor
         self.peerIP = peerIP
 
+        SocketOptions.suppressSigpipe(fd)
+
         var noTimeout = timeval(tv_sec: 0, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &noTimeout, socklen_t(MemoryLayout<timeval>.size))
 

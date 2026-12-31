@@ -180,9 +180,11 @@
                 </StackPanel>
 
                 <!-- File-missing footer used when the referenced file no longer
-                     exists on disk (moved or deleted after history was written). -->
+                     exists on disk (moved or deleted after history was written),
+                     and for the reason a file was not sent or did not arrive. -->
                 <TextBlock x:Name="FileMissingText"
                            Text="File no longer available"
+                           TextWrapping="Wrap"
                            Style="{StaticResource TokenTypeCaptionStyle}"
                            Visibility="Collapsed" />
 

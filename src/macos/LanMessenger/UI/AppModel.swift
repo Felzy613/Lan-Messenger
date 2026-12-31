@@ -372,6 +372,8 @@ final class AppModel: ObservableObject {
         removeOwnContact()
         migrateConversationLists()
         loadHistory()
+        restoreOutgoingFiles()
+        removeUnfinishedFiles()
         // After the history, because the click that started the app is delivered
         // as soon as this is set and has to find its conversation.
         NotificationService.shared.onOpened = { [weak self] conversation in
@@ -769,7 +771,7 @@ final class AppModel: ObservableObject {
         refreshConversations()
         // Deliver any queued messages and files for this peer.
         MessagingService.shared.deliverPending(toPeerIP: ip, peerPublicKeyB64: publicKeyB64)
-        deliverPendingFiles(toPeer: publicKeyB64, address: ip)
+        FileTransferService.shared.retryQueue(toPeer: publicKeyB64, address: ip)
     }
 
     /// A message decrypted under `key` arrived from `ip`, so that device is
@@ -796,7 +798,7 @@ final class AppModel: ObservableObject {
             if wasOffline { refreshConversations() }
             if moved {
                 MessagingService.shared.deliverPending(toPeerIP: ip, peerPublicKeyB64: key)
-                deliverPendingFiles(toPeer: key, address: ip)
+                FileTransferService.shared.retryQueue(toPeer: key, address: ip)
             }
             return
         }
@@ -1105,6 +1107,10 @@ final class AppModel: ObservableObject {
     // a stable messageId. "Delete for me" removes the entry locally only and
     // never sends a packet.
     func deleteMessage(_ entry: MessageEntry, peer: String, forEveryone: Bool) {
+        // A file that has not gone out yet must not still go out afterwards.
+        if !entry.incoming, let id = entry.messageId {
+            FileTransferService.shared.cancelOutgoing(id: id)
+        }
         if forEveryone {
             // A legacy thread has no key to tell anybody with.
             guard !entry.incoming, let messageId = entry.messageId, PeerID.isKey(peer) else { return }
@@ -1279,68 +1285,97 @@ final class AppModel: ObservableObject {
         }
     }
 
-    // Queue or send a file. If the peer is offline, the file path is persisted
-    // and retried whenever the peer comes back online.
+    // Queue a file. It is sent at once if the peer is online, and otherwise when
+    // they next are. Every attachment route ends here: picker, drop, paste and
+    // screenshot.
     func sendFile(path: String, toPeer key: String) {
         guard PeerID.isKey(key) else {
             NetLogger.warn("Send", "conversation \(key) has no identity key — not sending a file")
             return
         }
 
-        // Stream immediately only when the peer is actually online. Offline peers
-        // remain in the dict now (presence is explicit), so test isOnline rather
-        // than mere existence — otherwise the file would skip the persisted queue.
-        let address = liveAddress(forPeer: key)
-        if !address.isEmpty {
-            FileTransferService.shared.enqueue(filePath: path, toPeer: key, address: address)
-        } else {
-            // Persist the pending file so it survives an app restart while the peer is offline.
-            let username = ConfigStore.shared.config.contacts.first { $0.publicKeyB64 == key }?.username ?? "Unknown"
-            let pending = PendingFileConfig(
-                filePath: path,
-                peerPublicKeyB64: key,
-                peerUsername: username,
-                timestamp: Date().timeIntervalSince1970
-            )
-            ConfigStore.shared.config.pendingFiles.append(pending)
-            ConfigStore.shared.save()
+        // Asked now, not when its turn comes, so that a folder or a file that
+        // is too large says so while the user is still looking.
+        let problem = OutgoingFile.problem(atPath: path)
+        let id = FileTransferStore.newTransferID()
+        // The one bubble this file gets. Before the queue, whose status
+        // changes look for it.
+        addFileBubble(MessageEntry(
+            sender: ConfigStore.shared.config.username,
+            text: FileBubbles.marker + path,
+            incoming: false,
+            timestamp: Date().timeIntervalSince1970,
+            messageId: id,
+            status: problem == nil ? MessageStatus.queued : MessageStatus.failed,
+            readReceiptSent: false,
+            fileError: problem
+        ), peer: key)
+        if let problem {
+            NetLogger.warn("FileTransfer", "\(problem): \(path)")
+            return
+        }
+        FileTransferService.shared.enqueue(
+            filePath: path, id: id, toPeer: key,
+            peerName: ConfigStore.shared.config.contacts.first { $0.publicKeyB64 == key }?.username ?? "Unknown",
+            address: liveAddress(forPeer: key)
+        )
+    }
 
-            // Add an outgoing bubble so the user sees the queued file in the chat
-            let entry = MessageEntry(
-                sender: ConfigStore.shared.config.username,
-                text: "__FILE__:\(path)",
-                incoming: false,
-                timestamp: Date().timeIntervalSince1970,
-                messageId: nil,
-                status: "Queued",
-                readReceiptSent: false
-            )
-            HistoryStore.shared.append(entry: entry, forPeer: key)
-            HistoryStore.shared.save()
-            var list = messages[key] ?? []
-            list.append(entry)
-            messages[key] = list
-            refreshConversations()
+    private func addFileBubble(_ entry: MessageEntry, peer: String) {
+        HistoryStore.shared.append(entry: entry, forPeer: peer)
+        HistoryStore.shared.save()
+        messages[peer, default: []].append(entry)
+        refreshConversations()
+    }
+
+    /// Makes one change to a conversation's file bubbles, in the stored history
+    /// and in the copy the UI renders from.
+    @discardableResult
+    private func updateFileBubbles(_ peer: String, _ change: (inout [MessageEntry]) -> Bool) -> Bool {
+        let stored = HistoryStore.shared.updateFiles(forPeer: peer, change)
+        if stored { HistoryStore.shared.save() }
+        guard var entries = messages[peer], change(&entries) else { return stored }
+        messages[peer] = entries
+        return true
+    }
+
+    /// Matches the saved queue with its bubbles after a restart. A file that
+    /// was on its way when the app quit is waiting again, and one queued by a
+    /// version that gave files no id (2.2.2 and earlier) gets one.
+    private func restoreOutgoingFiles() {
+        for (i, item) in ConfigStore.shared.config.pendingFiles.enumerated() where PeerID.isKey(item.peerPublicKeyB64) {
+            let peer = item.peerPublicKeyB64
+            if let id = item.transferId {
+                updateFileBubbles(peer) { FileBubbles.setStatus(MessageStatus.queued, id: id, in: &$0) }
+                continue
+            }
+            let id = FileTransferStore.newTransferID()
+            ConfigStore.shared.config.pendingFiles[i].transferId = id
+            ConfigStore.shared.save()
+            if !updateFileBubbles(peer, { FileBubbles.adopt(path: item.filePath, id: id, in: &$0) }) {
+                addFileBubble(MessageEntry(
+                    sender: ConfigStore.shared.config.username, text: FileBubbles.marker + item.filePath,
+                    incoming: false, timestamp: item.timestamp, messageId: id,
+                    status: MessageStatus.queued, readReceiptSent: false
+                ), peer: peer)
+            }
         }
     }
 
-    private func deliverPendingFiles(toPeer peerPublicKeyB64: String, address ip: String) {
-        // 1) Re-trigger any in-memory queue that stalled on an earlier failed attempt.
-        FileTransferService.shared.retryQueue(toPeer: peerPublicKeyB64, address: ip)
-
-        // 2) Drain the persistent pending-file queue for this peer.
-        var pending = ConfigStore.shared.config.pendingFiles
-        let toDeliver = pending.filter { $0.peerPublicKeyB64 == peerPublicKeyB64 }
-        guard !toDeliver.isEmpty else { return }
-
-        for item in toDeliver {
-            guard FileManager.default.fileExists(atPath: item.filePath) else { continue }
-            FileTransferService.shared.enqueue(filePath: item.filePath, toPeer: peerPublicKeyB64, address: ip)
+    /// Clears out what a quit or a crash in the middle of a transfer left in
+    /// the inbox.
+    private func removeUnfinishedFiles() {
+        let inbox = ConfigStore.shared.inboxDirectory
+        DispatchQueue.global(qos: .utility).async {
+            let files = FileTransferStore.unfinishedFiles(in: inbox)
+            guard !files.isEmpty else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let received = self.messages.values.joined().filter { $0.incoming && $0.text.hasPrefix(FileBubbles.marker) }
+                FileTransferStore.shared.removeUnfinished(
+                    files, keeping: Set(received.map { ($0.text as NSString).lastPathComponent }))
+            }
         }
-
-        pending.removeAll { $0.peerPublicKeyB64 == peerPublicKeyB64 }
-        ConfigStore.shared.config.pendingFiles = pending
-        ConfigStore.shared.save()
     }
 
     // MARK: - Conversation actions
@@ -1547,21 +1582,6 @@ final class AppModel: ObservableObject {
                 for i in entries.indices where entries[i].messageId == msgId {
                     entries[i].status = status
                 }
-                // Heuristic: promote all outgoing file entries when any message in
-                // this conversation gets a higher-ranked acknowledgement. This covers
-                // both legacy entries (messageId == nil) and new entries where the
-                // receiver hasn't yet sent an individual file receipt (e.g., still
-                // running an older version of the app). The rank check ensures we
-                // never downgrade a status that was already set by a direct receipt.
-                let newRank = Self.statusRank(status)
-                for i in entries.indices
-                    where entries[i].text.hasPrefix("__FILE__:")
-                    && !entries[i].incoming
-                    && entries[i].messageId != msgId {
-                    if newRank > Self.statusRank(entries[i].status) {
-                        entries[i].status = status
-                    }
-                }
                 self.messages[peer] = entries
             }
         }
@@ -1616,66 +1636,49 @@ final class AppModel: ObservableObject {
         FileTransferService.shared.onProgress = { [weak self] peer, label, bytes, total in
             self?.activeTransfers[peer] = (label, bytes, total)
         }
-        FileTransferService.shared.onError = { [weak self] peer, _ in
-            // Clear the in-progress banner so the UI doesn't stay stuck at 0%.
+        FileTransferService.shared.onTransferEnded = { [weak self] peer in
+            // Whatever became of the file, or the banner stays up for good.
             self?.activeTransfers.removeValue(forKey: peer)
         }
-        FileTransferService.shared.onComplete = { [weak self] peer, _, transferId, localURL in
-            guard let self else { return }
-            self.activeTransfers.removeValue(forKey: peer)
-            guard let url = localURL else { return }   // receiver side — no outgoing bubble needed
-            let entry = MessageEntry(
-                sender: ConfigStore.shared.config.username,
-                text: "__FILE__:\(url.path)",
-                incoming: false,
-                timestamp: Date().timeIntervalSince1970,
-                messageId: transferId,   // stable ID enables receipt matching
-                status: "Sent",
-                readReceiptSent: false
-            )
-            HistoryStore.shared.append(entry: entry, forPeer: peer)
-            HistoryStore.shared.save()
-            var list = self.messages[peer] ?? []
-            list.append(entry)
-            self.messages[peer] = list
-            self.refreshConversations()
+        FileTransferService.shared.onOutgoingStatus = { [weak self] peer, id, status, reason in
+            self?.updateFileBubbles(peer) { FileBubbles.setStatus(status, reason: reason, id: id, in: &$0) }
         }
-        FileTransferService.shared.onIncomingFile = { [weak self] peer, address, sender, transferId, url in
+        FileTransferService.shared.onOutgoingRenamed = { [weak self] peer, old, new in
+            self?.updateFileBubbles(peer) { FileBubbles.rename(from: old, to: new, in: &$0) }
+        }
+        FileTransferService.shared.onIncomingFailed = { [weak self] failure in
             guard let self else { return }
+            self.updateFileBubbles(failure.peer) { FileBubbles.clearFailedIncoming(filename: failure.filename, in: &$0) }
+            self.addFileBubble(FileBubbles.failedIncoming(
+                filename: failure.filename, reason: failure.reason, id: failure.transferId,
+                sender: failure.sender, inboxDir: ConfigStore.shared.inboxDirectory
+            ), peer: failure.peer)
+        }
+        FileTransferService.shared.onIncomingFile = { [weak self] file in
+            guard let self else { return }
+            let peer = file.peer
             // Its chunks decrypted under the key, so the device is at `address`.
-            self.notePeerAddress(key: peer, ip: address, sender: sender)
-            NotificationService.shared.showFileReceived(in: peer, from: sender, filename: url.lastPathComponent)
+            self.notePeerAddress(key: peer, ip: file.address, sender: file.sender)
+            NotificationService.shared.showFileReceived(in: peer, from: file.sender, filename: file.url.lastPathComponent)
+            // A file resurfaces a previously-deleted thread the way a text does.
+            if ConfigStore.shared.config.hiddenConversations.contains(peer) {
+                ConfigStore.shared.config.hiddenConversations.removeAll { $0 == peer }
+                ConfigStore.shared.save()
+            }
+            self.updateFileBubbles(peer) { FileBubbles.clearFailedIncoming(filename: file.filename, in: &$0) }
             // Prefix "__FILE__:" so MessageBubbleView can render a file bubble with an Open button.
-            let entry = MessageEntry(
-                sender: sender,
-                text: "__FILE__:\(url.path)",
+            self.addFileBubble(MessageEntry(
+                sender: file.sender,
+                text: FileBubbles.marker + file.url.path,
                 incoming: true,
                 timestamp: Date().timeIntervalSince1970,
-                messageId: transferId,   // stable ID enables read-receipt matching
+                messageId: file.transferId,   // stable ID enables read-receipt matching
                 status: "",
                 readReceiptSent: false
-            )
-            HistoryStore.shared.append(entry: entry, forPeer: peer)
-            HistoryStore.shared.save()
-            var list = self.messages[peer] ?? []
-            list.append(entry)
-            self.messages[peer] = list
-            self.refreshConversations()
+            ), peer: peer)
             // Notify the sender that the file was delivered (→ two grey checks),
             // over the connection's own address: it just came from there.
-            MessagingService.shared.sendReceipt(type: "sent_receipt", messageId: transferId, toPeerIP: address)
-        }
-    }
-
-    // Rank used to ensure status only moves forward (Queued → Sending → Sent → Delivered → Read).
-    private static func statusRank(_ status: String) -> Int {
-        switch status {
-        case "Queued":    return 0
-        case "Sending":   return 1
-        case "Sent":      return 2
-        case "Delivered": return 3
-        case "Read":      return 4
-        default:          return -1
+            MessagingService.shared.sendReceipt(type: "sent_receipt", messageId: file.transferId, toPeerIP: file.address)
         }
     }
 }

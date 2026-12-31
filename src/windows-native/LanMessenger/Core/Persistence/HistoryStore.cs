@@ -65,6 +65,9 @@ public sealed class MessageEntry : IJsonOnDeserialized
             // Attachments are never edited, relayed, or sent as a reply.
             : Edited || (Incoming && (DeliveryPath is not null || ReplyToMessageId is not null
                                       || ReplyToPreview is not null));
+    // Why an attachment was not sent or did not arrive, as its bubble says it.
+    // null for every other entry; older versions ignore the field.
+    [JsonPropertyName("file_error")]        public string? FileError       { get; set; }
 
     // Identity comparison used by deletion/removal — prefer MessageId when both
     // entries have one, otherwise fall back to timestamp+sender+text+direction.

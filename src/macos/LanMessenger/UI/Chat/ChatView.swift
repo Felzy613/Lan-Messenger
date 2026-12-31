@@ -164,6 +164,7 @@ struct ChatView: View {
         guard providers.contains(where: { $0.hasItemConformingToTypeIdentifier(fileURLType) }) else {
             return false
         }
+        guard !AttachmentPasteboard.isFromBubble(providers) else { return false }
         AttachmentPasteboard.loadDroppedPaths(from: providers) { paths in
             NetLogger.ui(event: "attachment_dropped", peer: String(peerID.prefix(8)), detail: "\(paths.count) file(s)")
             for path in paths {

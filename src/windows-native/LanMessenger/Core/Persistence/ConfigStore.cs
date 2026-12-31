@@ -34,13 +34,17 @@ public sealed class PendingMessageConfig
     [JsonPropertyName("relay_stored")]       public bool   RelayStored      { get; set; }
 }
 
-// File queued for an offline peer; delivered when the peer reappears.
+// A file on its way to a peer. Stays here from the moment it is chosen until it
+// has been sent or cannot be, whether or not the peer is online.
 public sealed class PendingFileConfig
 {
     [JsonPropertyName("file_path")]           public string FilePath        { get; set; } = "";
     [JsonPropertyName("peer_public_key_b64")] public string PeerPublicKeyB64 { get; set; } = "";
     [JsonPropertyName("peer_username")]       public string PeerUsername    { get; set; } = "";
     [JsonPropertyName("timestamp")]           public double Timestamp        { get; set; }
+    // The transfer_id it will be sent under, which is also its bubble's
+    // message_id. Missing in entries queued by 2.2.5 and earlier.
+    [JsonPropertyName("transfer_id")]         public string? TransferId      { get; set; }
 }
 
 public sealed class AppConfig

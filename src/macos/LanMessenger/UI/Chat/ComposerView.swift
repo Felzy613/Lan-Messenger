@@ -532,12 +532,21 @@ final class PastingTextView: NSTextView {
         AttachmentPasteboard.fileURLs(on: sender.draggingPasteboard).map(\.path)
     }
 
+    /// A file dragged from inside this app is one of the thread's own bubbles,
+    /// and dropping it back is not a request to send it again. Refused outright:
+    /// `super` would type its path into the draft.
+    private func isOwnBubble(_ sender: NSDraggingInfo) -> Bool {
+        sender.draggingSource != nil && !droppedPaths(sender).isEmpty
+    }
+
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        droppedPaths(sender).isEmpty ? super.draggingEntered(sender) : .copy
+        if isOwnBubble(sender) { return [] }
+        return droppedPaths(sender).isEmpty ? super.draggingEntered(sender) : .copy
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        droppedPaths(sender).isEmpty ? super.draggingUpdated(sender) : .copy
+        if isOwnBubble(sender) { return [] }
+        return droppedPaths(sender).isEmpty ? super.draggingUpdated(sender) : .copy
     }
 
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
@@ -545,6 +554,7 @@ final class PastingTextView: NSTextView {
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        if isOwnBubble(sender) { return false }
         let paths = droppedPaths(sender)
         guard !paths.isEmpty else { return super.performDragOperation(sender) }
         onDropAttachments(paths)

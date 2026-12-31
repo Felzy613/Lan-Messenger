@@ -146,6 +146,7 @@ state for the app.
 | `src/macos/LanMessenger/Core/Networking/DiscoveryService.swift` | UDP discovery sockets, per-interface multicast/broadcast/unicast beacons, replies, goodbye/probe, receive loop, and self-suppression. |
 | `src/macos/LanMessenger/Core/Networking/NetworkCoordinator.swift` | Owns network lifecycle, discovery, TCP listener, inbound frame validation, peer sessions, and callbacks. |
 | `src/macos/LanMessenger/Core/Networking/InboundConnectionGate.swift` | Limits on open inbound connections and large frames, and which connection is hung up at a limit. |
+| `src/macos/LanMessenger/Core/Networking/SocketOptions.swift` | `suppressSigpipe`, which every TCP socket needs: without it, writing to a peer that has gone away ends the process. |
 | `src/macos/LanMessenger/Core/Networking/PeerSession.swift` | Persistent TCP peer connection with reconnect backoff and serial outgoing queue. |
 | `src/macos/LanMessenger/Core/Networking/PresenceEvaluator.swift` | Pure LAN presence state machine (Online/Probing/Offline) from `last_seen`; the testable core driving online/offline status. |
 
@@ -202,7 +203,8 @@ untestable; everything above it runs against in-memory doubles. See
 | `src/macos/LanMessenger/Core/Persistence/TestIsolation.swift` | Whether this process is an XCTest run, and the per-process temp paths that `HistoryStore`, `ConfigStore` and `NetLogger` use instead of Application Support when it is. `KeyManager` uses it to stay out of the Keychain. Mirror of `TestIsolation.cs`. |
 | `src/macos/LanMessenger/Core/Persistence/PeerID.swift` | Conversation ids: what a peer identity key is, the `ip:<address>` legacy form, and the pure migration (`resolve`, `rekey`, `merge`) that re-files address-named history. Mirror of `PeerId.cs`. |
 | `src/macos/LanMessenger/Core/Persistence/MessageStatus.swift` | Central monotonic message-status ranking. |
-| `src/macos/LanMessenger/Core/Persistence/FileTransferStore.swift` | Incoming temp file state, outgoing queues, active transfer tracking, and final filename deduplication. |
+| `src/macos/LanMessenger/Core/Persistence/FileTransferStore.swift` | Incoming temp file state, the persisted outgoing queue, active transfer tracking, final filename deduplication, quarantine, and removal of leftover `.part` files. |
+| `src/macos/LanMessenger/Core/Persistence/FileBubbles.swift` | What a transfer may do to its bubble, as pure functions over one thread, and the sentences that say why a file failed. |
 
 ## macOS Services
 
@@ -210,6 +212,7 @@ untestable; everything above it runs against in-memory doubles. See
 |---|---|
 | `src/macos/LanMessenger/Core/Services/MessagingService.swift` | Text send/receive, typing, receipts, pending message retry, reply metadata, and status updates. |
 | `src/macos/LanMessenger/Core/Services/FileTransferService.swift` | File send/receive, encrypted chunks, ordered background writes, queued retry, and progress callbacks. |
+| `src/macos/LanMessenger/Core/Services/OutgoingFile.swift` | Opens a file for sending, or says why it cannot be sent: missing, a folder, not a file, over 2 GiB, unreadable. |
 | `src/macos/LanMessenger/Core/Services/NotificationService.swift` | UserNotifications wrapper for message and file notifications. Each carries its conversation id, and a click on one opens that thread; a click that arrives before the model is listening is held. |
 | `src/macos/LanMessenger/Core/Services/UpdateService.swift` | GitHub release checks, ZIP download, required SHA256 verification, extraction and checks beside the installed app, the helper script that swaps the apps or puts the old one back, and the report after a failed update. Also builds the in-app changelog (`stripReleasePageSections` + `mergedReleaseNotes`), which merges every release between the installed build and the offered one. |
 | `src/macos/LanMessenger/Core/Services/LoginItemService.swift` | macOS 13+ launch-at-login management through `SMAppService.mainApp`. |
@@ -267,6 +270,10 @@ untestable; everything above it runs against in-memory doubles. See
 | `src/macos/LanMessengerTests/MediaPreviewTests.swift` | AVKit is linked into the app itself, and closing a preview stops its film. |
 | `src/macos/LanMessengerTests/NotificationClickTests.swift` | A notification names its conversation, a click reports it, and an early click is held. |
 | `src/macos/LanMessengerTests/ReadingStateTests.swift` | When a conversation counts as being read. Mirrors `ReadingStateTests.cs`. |
+| `src/macos/LanMessengerTests/FileTransferServiceTests.swift` | Files sent to and received from a real loopback socket: whole or reported as failed, one bad file not affecting the next, retries, leftovers, quarantine. |
+| `src/macos/LanMessengerTests/FileBubblesTests.swift` | Which status changes a file bubble accepts, retries and adoption keeping one bubble, and the optional stored fields. |
+| `src/macos/LanMessengerTests/SocketOptionsTests.swift` | Writing to a closed peer returns an error instead of killing the process, for every place that opens or accepts a socket. |
+| `src/macos/LanMessengerTests/TestTCPPeer.swift` | A loopback listener that reads to the end or disconnects mid-send. Not tests. |
 | `src/macos/LanMessengerTests/GlassTokensTests.swift` | Spot values from the generated tokens, the WCAG contrast floors (each glass composited over the wallpaper and its glow, the worse taken), and `AvatarPalette` equal to the `avatar-*` tokens. Mirrors `GlassTokensTests.cs`. |
 | `src/macos/LanMessengerTests/AvatarPaletteTests.swift` | The avatar palette, and each name's hash and slot, against `avatar_palette_vector.json`. Mirrors `AvatarPaletteTests.cs`. |
 | `src/macos/LanMessengerTests/TestIsolationTests.swift` | A test run's logs, config and history paths resolve to scratch, never to Application Support, including the logger with no override set. Mirrors `TestIsolationTests.cs`. |
@@ -454,8 +461,10 @@ them honest. See [REMOTE_DESKTOP.md](REMOTE_DESKTOP.md).
 | `src/windows-native/LanMessenger/Core/Persistence/TestIsolation.cs` | Whether this process is an MSTest run, and the per-process temp paths that `HistoryStore`, `ConfigStore` and `LanLogger` use instead of `%APPDATA%` when it is. `KeyManager` uses it to stay away from the real key file. Mirror of `TestIsolation.swift`. |
 | `src/windows-native/LanMessenger/Core/Persistence/PeerId.cs` | Conversation ids and the pure address→key migration. Mirror of `PeerID.swift`. |
 | `src/windows-native/LanMessenger/Core/Persistence/MessageStatus.cs` | Central monotonic message-status ranking. |
-| `src/windows-native/LanMessenger/Core/Persistence/FileTransferStore.cs` | Incoming temp files, outgoing queues, active transfer state, and final filename dedupe. |
+| `src/windows-native/LanMessenger/Core/Persistence/FileTransferStore.cs` | Incoming temp files, the persisted outgoing queue, active transfer state, final filename dedupe, and removal of leftover `.part` files. |
 | `src/windows-native/LanMessenger/Core/Persistence/AttachmentPath.cs` | Which file a stored attachment may name: never a network or device path for an incoming one, unless the inbox is there. |
+| `src/windows-native/LanMessenger/Core/Persistence/FileBubbles.cs` | What a transfer may do to its bubble, and why a file failed. Mirror of the Swift file. |
+| `src/windows-native/LanMessenger/Core/Persistence/WindowsFileName.cs` | Turns a name that is legal on a Mac into one Windows can save. |
 
 ## Windows Services
 
@@ -463,6 +472,7 @@ them honest. See [REMOTE_DESKTOP.md](REMOTE_DESKTOP.md).
 |---|---|
 | `src/windows-native/LanMessenger/Core/Services/MessagingService.cs` | Text send/receive, typing, receipts, pending retry, reply metadata, logs, and status updates. |
 | `src/windows-native/LanMessenger/Core/Services/FileTransferService.cs` | File send/receive, encrypted chunks, per-transfer channels, queued retry, and progress callbacks. |
+| `src/windows-native/LanMessenger/Core/Services/OutgoingFile.cs` | Opens a file for sending, sharing it with a program that has it open, or says why it cannot be sent. |
 | `src/windows-native/LanMessenger/Core/Services/NotificationService.cs` | Windows toast notification wrapper. Each toast names its conversation, and `Activated` reports a click inside the running process. |
 | `src/windows-native/LanMessenger/Core/Services/SingleInstance.cs` | Keeps the app to one copy per Windows session, using a named mutex and event; a second launch shows the first one's window. |
 | `src/windows-native/LanMessenger/Core/Services/StartupNotices.cs` | Data problems found while starting, shown in a message box once the window is up. |
@@ -541,6 +551,9 @@ them honest. See [REMOTE_DESKTOP.md](REMOTE_DESKTOP.md).
 | `src/windows-native/LanMessenger.Tests/ClipboardAttachmentsTests.cs` | Ctrl+V paste precedence and pasted-image filename safety. |
 | `src/windows-native/LanMessenger.Tests/DataSafetyTests.cs` | Mirror of the Swift suite, with file locks and DPAPI files in temp. |
 | `src/windows-native/LanMessenger.Tests/UpdateSafetyTests.cs` | Checksum lookup and refusal, stalled downloads, the report after an update, and the relaunch script run against a stand-in app. |
+| `src/windows-native/LanMessenger.Tests/FileTransferServiceTests.cs` | Mirror of the Swift suite, plus many transfers at once and files open in another program. |
+| `src/windows-native/LanMessenger.Tests/FileBubblesTests.cs` | Mirror of the Swift suite. |
+| `src/windows-native/LanMessenger.Tests/FileNameTests.cs` | Names from a Mac, checked against the rules and by creating them on the real file system. |
 | `src/windows-native/LanMessenger.Tests/ConfigStoreTests.cs` | Config and filename sanitization tests. |
 | `src/windows-native/LanMessenger.Tests/CryptoTests.cs` | Session/history crypto round trips and known vector tests. |
 | `src/windows-native/LanMessenger.Tests/FrameCodecTests.cs` | Frame codec and known frame tests. |
@@ -624,7 +637,7 @@ These directories may exist locally but are not source:
 | Encryption | both `Core/Crypto` trees and both crypto tests |
 | Discovery | `DiscoveryService` and `NetworkInterfaceMonitor` on both platforms |
 | Text message behavior | `MessagingService`, `HistoryStore`, `MessageStatus`, `AppModel` |
-| File transfer behavior | `FileTransferService`, `FileTransferStore`, packet validation |
+| File transfer behavior | `FileTransferService`, `FileTransferStore`, `FileBubbles`, `OutgoingFile`, packet validation |
 | Contacts/conversations | `AppModel`, platform sidebar/contact UI |
 | macOS UI shell | `LanMessengerApp.swift`, `UI/*` Swift files |
 | Windows UI shell | `MainWindow.xaml(.cs)`, `UI/*` XAML/C# files |

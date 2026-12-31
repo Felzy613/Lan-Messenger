@@ -33,8 +33,10 @@ struct MessageBubbleView: View {
 
     /// The media classification for the attached file, or `.other` if this is a text bubble.
     /// Images and videos render through `MediaBubbleView` for an inline preview.
+    /// A file that was not sent or did not arrive is `.other` as well: its
+    /// bubble has a reason to show, and there may be nothing to preview.
     private var mediaKind: MediaKind {
-        guard let path = filePath else { return .other }
+        guard let path = filePath, entry.fileError == nil else { return .other }
         return MediaKind.from(path: path)
     }
 
@@ -145,6 +147,12 @@ struct MessageBubbleView: View {
                         relayBadge
                         if !entry.incoming { statusIcon }
                     }
+                    if let reason = entry.fileError {
+                        Text(reason)
+                            .font(GlassTokens.Typography.caption)
+                            .foregroundStyle(Theme.dangerInk)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer(minLength: 0)
                 if fileExists {
@@ -177,7 +185,7 @@ struct MessageBubbleView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Show \(name) in Finder")
-                } else {
+                } else if entry.fileError == nil {
                     Text("Deleted")
                         .font(GlassTokens.Typography.caption)
                         .foregroundStyle(meta)

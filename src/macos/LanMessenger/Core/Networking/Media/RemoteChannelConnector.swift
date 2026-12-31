@@ -39,10 +39,7 @@ enum RemoteChannelConnector {
 
         let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else { return -1 }
-        // A peer that closes on us mid-write must be an error, not a signal that
-        // ends the app.
-        var on: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        SocketOptions.suppressSigpipe(fd)
 
         let flags = fcntl(fd, F_GETFL)
         _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)

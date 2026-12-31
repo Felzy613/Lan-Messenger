@@ -110,6 +110,21 @@ final class AttachmentPasteboardTests: XCTestCase {
         let provider = try XCTUnwrap(AttachmentPasteboard.outgoingProvider(forFileAt: file.path))
         XCTAssertEqual(provider.suggestedName, "quarterly notes.txt")
     }
+
+    // Dragging a bubble and letting go over the thread it came from sent the
+    // file again.
+    func testADragFromABubbleIsToldApartFromOneFromFinder() throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lm-drag-\(UUID().uuidString).txt")
+        try Data("hello".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        let bubble = try XCTUnwrap(AttachmentPasteboard.outgoingProvider(forFileAt: file.path))
+        XCTAssertTrue(AttachmentPasteboard.isFromBubble([bubble]))
+        XCTAssertTrue(bubble.hasItemConformingToTypeIdentifier("public.file-url"), "Finder needs the file itself")
+        XCTAssertFalse(AttachmentPasteboard.isFromBubble([try XCTUnwrap(NSItemProvider(contentsOf: file))]))
+        XCTAssertTrue(AttachmentPasteboard.dropTypes.contains(AttachmentPasteboard.bubbleAttachment))
+    }
 }
 
 // Naming and placement of attachments the app generates itself.

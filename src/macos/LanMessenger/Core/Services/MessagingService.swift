@@ -813,6 +813,7 @@ final class MessagingService {
         let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else { return false }
         defer { Darwin.close(fd) }
+        SocketOptions.suppressSigpipe(fd)
 
         // 5-second send timeout — if a send stalls the background thread
         // returns promptly so the message can be queued for later delivery.
